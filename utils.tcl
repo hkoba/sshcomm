@@ -238,26 +238,53 @@ namespace eval ::sshcomm::utils {
 	expr {! $rc}
     }
     
+    # Modal password dialog. Returns the password, or "" when cancelled
+    # (Cancel button, Escape, or closing the window).
     proc askpass {{title "Password"} {w .askpass}} {
+	# The state lives in a global array, on purpose outside ::sshcomm:
+	# [sshcomm::definition] ships every variable below ::sshcomm to the
+	# remote, and a password being typed must never be among them.
+	upvar #0 ::_sshcomm_askpass askpass
+	set an ::_sshcomm_askpass
 	catch {destroy $w}
+	set askpass($w,password) ""
+	set askpass($w,show) 0
+	unset -nocomplain askpass($w,result)
+	set done [list set ${an}($w,result)]
+
 	toplevel $w -borderwidth 10
 	wm title $w $title
 	label  $w.p -text $title
-	entry  $w.pass -show * -textvar _password
+	entry  $w.pass -show * -textvariable ${an}($w,password)
+	checkbutton $w.show -text Show \
+	    -variable ${an}($w,show) \
+	    -command [list apply {{w vn} {
+		$w.pass configure -show [expr {[set $vn] ? "" : "*"}]
+	    }} $w ${an}($w,show)]
 	label  $w.dummy -text ""
-	button $w.ok -text OK -command {set _res $_password}
-	button $w.cancel -text Cancel -command {set _res {}}
-	grid   $w.p $w.pass -         -sticky wns
+	button $w.ok -text OK -command "$done ok"
+	button $w.cancel -text Cancel -command "$done cancel"
+	grid   $w.p $w.pass -         $w.show -sticky wns
 	grid   $w.dummy x   x
 	grid   x    $w.ok   $w.cancel -sticky news
 	bind $w <Return> [list $w.ok invoke]
 	bind $w <Escape> [list $w.cancel invoke]
+	wm protocol $w WM_DELETE_WINDOW [list $w.cancel invoke]
+	# Destroyed behind our back: do not leave the caller in vwait forever.
+	bind $w <Destroy> [list apply {{w W done} {
+	    if {$W eq $w} {{*}$done cancel}
+	}} $w %W $done]
 	raise $w
-	grab set $w
-	vwait _res
-	destroy $w
-	unset ::_password
-	return $::_res
+	focus $w.pass
+	catch {grab set $w}
+	vwait ${an}($w,result)
+
+	set password [expr {$askpass($w,result) eq "ok"
+			    ? $askpass($w,password) : ""}]
+	catch {bind $w <Destroy> {}}
+	catch {destroy $w}
+	array unset askpass $w,*
+	set password
     }
 }
 

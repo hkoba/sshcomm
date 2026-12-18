@@ -51,6 +51,12 @@ comm::comm send -async $c2 {script...}
 | `-sudo` | `no` | リモートで `sudo` を介して tclsh を起動 |
 | `-sudo-askpass-path` | `""` | 外部 askpass ヘルパのパス（→ `SUDO_ASKPASS` + `sudo -A`）|
 | `-sudo-askpass-command` | `""` | パスワードを返す Tcl コールバック（→ `sudo -S`）|
+| `-askpass-relay` | `no` | リモート側の `SUDO_ASKPASS` 問い合わせを `ssh -R` 経由でローカルへ中継する（[architecture.md](architecture.ja.md) §12）。上の旧 `-sudo*` 3 オプションとは併用不可 |
+| `-askpass-relay-command` | `""` | `{*}$cmd $connection $prompt` の形で呼ばれ、パスワードを返すコマンドプレフィックス。エラーまたは空文字列はキャンセル扱い。既定は `::sshcomm::askpass-relay-ask`（Tk がロード済みなら `::sshcomm::utils::askpass` のダイアログ。`utils.tcl` から autoload される。無ければ端末）|
+| `-askpass-relay-dir` | `""` | ヘルパースクリプトを置くリモートの親ディレクトリ。既定は `$XDG_RUNTIME_DIR`、次に `/run/user/$UID`。どちらも無ければエラー |
+| `-askpass-rport` | `""` | `-R` フォワードのリモート側ポート（空なら `-rport` と一緒に探索）|
+| `-via` | `""` | サブ接続の親 connection。`subconnection` / `sudo` が設定する（手で指定するものではない）|
+| `-launcher` | `""` | サブ接続の tclsh の前に置くコマンドプレフィックス（例: `sudo -A`）|
 | `-env-lang` | `""` | リモートの `LANG` 環境変数 |
 | `-debug` | `no` | 全デバッグ機能を有効化（後述）|
 | `-remote-config` | `{}` | リモート `remote::setup` へ渡す設定（例: `-verbose yes`）|
@@ -95,6 +101,11 @@ comm::comm send -async $c2 {script...}
 | `remote eval command` | `:321` | 制御チャネル経由の同期 RPC（貧者のRPC）|
 | `rchan open cid fileName` | `:618` | **【実験的】** リモートファイルをローカルへストリーム（`r` のみ）|
 | `rchan socketpair` | `:649` | **【実験的】** 生ソケット対を作る |
+| `sudo ?-user name? ?options?` | — | リモートで `sudo -A` 経由の 2 つ目の tclsh を起動し、サブ接続として返す。サブ接続は完全な `sshcomm::connection`（`comm new`・`rchan`・`remote eval`・`-control-channel` などがそのまま使える）|
+| `subconnection ?-launcher prefix? ?options?` | — | `sudo` の汎用形。リモート tclsh の下で `{*}$prefix tclsh` を起動する |
+| `children` | — | 生きているサブ接続の一覧。親の destroy 時に一緒に破棄される |
+| `askpass-relay path` | — | 設置済みヘルパーのリモートパス（リモートの `$SUDO_ASKPASS` の値）|
+| `probe-remote-ports host ?count?` | — | リモートの空きポートを 1 回の ssh 実行で `count` 個探す |
 
 ## 4. コード転送 API
 
@@ -134,7 +145,8 @@ $cid d bark          ;# => Hachi barks.
 ## 6. ユーティリティ API（`::sshcomm::utils`、`utils.tcl`）
 
 > 注意: `pkgIndex.tcl` は `sshcomm.tcl` のみをロードする。`utils.tcl` を使うには
-> 別途 `source` が必要（`sshcomm.tcl` の `askpass-helper` は `::sshcomm::utils::askpass` に依存）。
+> 別途 `source` が必要。例外は `::sshcomm::utils::askpass` で、`sshcomm.tcl` が Tcl 標準の autoload
+> （`::auto_index`）に登録するため、最初の呼び出しで `utils.tcl` が自動的に `source` される。
 
 代表的なもの（`utils.tcl`）:
 
@@ -144,7 +156,7 @@ $cid d bark          ;# => Hachi barks.
   `write_file_lines` / `append_file` / `file-has` / `filelist-having` / `for-chan-line`
 - その他: `scope_guard`（unset トレースで後始末）/ `shell-quote-string` /
   `catch-exec` / `catch-exec-noerror` / `default` / `is-empty` / `text-of-list-of-list`
-- GUI: `askpass`（Tk のパスワード入力ダイアログ）
+- GUI: `askpass`（Tk のパスワード入力ダイアログ。`Show` チェックボタンで表示・非表示を切り替え。キャンセル時は空文字列）
 - sudo 連携: `create-echopass`（`SUDO_ASKPASS` 用の使い捨てスクリプト生成）
 
 ## 7. 非推奨 API（`sshcomm.tcl:906`〜）

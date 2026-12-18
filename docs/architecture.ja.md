@@ -229,3 +229,55 @@
 - `pooled_ssh host args`: プールにあれば再利用（**2回目以降 `args` は無視される**、コード内に疑問コメント）。
 - `sshcomm::comm host` はこのプールを使う。`sshcomm::ssh` は毎回新規。
 - `list-connections` / `forget host` / `forget-all`。`connection` の destructor もプール entry を掃除する。
+
+## 12. askpass リレーとサブ接続
+
+### 12.1 askpass リレー（`-askpass-relay yes`）
+
+リモート tclsh の下で起動された `sudo -A` は、すべて**ローカル**のプロセスにパスワードを問い合わせる。
+
+```
+ローカル                            リモート（ログインユーザー）
+askpass listener  <--- ssh -R ----  ヘルパー ($SUDO_ASKPASS)  <--- sudo -A
+```
+
+1. `remote open` がローカルのループバック（ポート 0）に listener を開き、接続ごとの cookie を作る。
+   `-R` フォワード用のリモートポートは、`probe-remote-ports` が `-rport` と同じ ssh 実行で探す。
+2. `forwarder` が `-R askpass-rport:localhost:listenerのポート` と `-o ExitOnForwardFailure=yes` を足す
+   （探索後にリモートポートを先取りされた場合、ヘルパーが他人と話すのではなく接続エラーになる）。
+3. `remote setup` の後、`remote::askpass-install` がヘルパーを
+   `$XDG_RUNTIME_DIR/sshcomm-<pid>/askpass`（ディレクトリ・ファイルとも 0700）に書き、`::env(SUDO_ASKPASS)` を設定する。
+   ファイルに入るのはポートと cookie だけで、パスワードは入らない。ディレクトリはリモート tclsh の終了時に削除される。
+4. ヘルパーは cookie と `askpass <プロンプトの hex>` を送る。listener は `-askpass-relay-command` を呼び、
+   `ok <パスワードの hex>` または `cancel` を返す。問い合わせは 1 件ずつ処理する。
+
+リモート tclsh に中継させず `-R` を使う理由: リモートで `exec sudo -A ...` を実行するとリモートのイベントループが
+止まるが、その間もヘルパーの問い合わせは通らなければならない。同じ理由で、リモートのコマンドが走っている間
+**ローカル**側もイベントループにいる必要がある。そのようなコマンドは `comm send` 経由か、`-control-channel socket` での
+`remote eval` で呼ぶこと。pipe モードの `remote eval` は応答を blocking の `gets` で読むので、ヘルパーに応答できない。
+
+プロンプトの文言はリモートから来るので参考表示にとどめ、既定ダイアログのホスト名はローカルで付ける。
+リモートの `sshd` がリモート TCP フォワードを許可している必要がある（`AllowTcpForwarding yes|remote`）。
+
+### 12.2 サブ接続（`$conn sudo`, `$conn subconnection`）
+
+```tcl
+set conn [sshcomm::connection %AUTO% -host h -askpass-relay yes]
+set root [$conn sudo]                 ;# リレー経由で 1 回だけパスワードを聞かれる
+set cid  [$root comm new]
+comm::comm send $cid {exec systemctl restart foo}
+```
+
+親接続のリモート tclsh が、2 つ目の tclsh にとっての ssh の役をする:
+
+- **制御路**: 親が生のフォワードソケットを 1 本渡す（`rchan socketpair`）。
+  `remote::spawn-relay` が `{*}$launcher tclsh` を起動し、その stdin/stdout をこのソケットに接続する。
+  サブ接続にとって、このソケットが通常の接続の ssh パイプにあたる。
+- **フォワード**: 2 つ目の tclsh は通常の `remote::setup` を実行し、自分で選んだループバックのポートで listen する
+  （ポート 0 指定なので、探索も先取りの競合もない）。`forward open` は親からもう 1 本生ソケットを取り、
+  `remote::splice-connect` にそのポートへ繋がせる。cookie のハンドシェイクは変更なしで動く。
+- 新しい tclsh からの最初の 1 行は、blocking の `gets` ではなく `vwait` で待つ。その時点で `sudo` が
+  リレー経由でパスワードを聞いている可能性があるため。
+
+サブ接続の通信はすべて親のリモート tclsh のイベントループを通る。そこで長い blocking `exec` をすると、その間
+サブ接続も止まるので、重い処理はサブ接続側で行うこと。`sudo` は sudoers に `requiretty` が無い設定で使う。

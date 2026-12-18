@@ -232,6 +232,121 @@ test $P-ssh-windows-sshcmd-3 {
 } -result [list plink -L 3333:foobar:4444 localhost]
 
 #========================================
+# askpass relay (-askpass-relay), connection-free parts.
+
+test $P-askpass-validate-sudo "-askpass-relay excludes the legacy -sudo options" -body {
+    set res {}
+    foreach legacy {{-sudo yes} {-sudo-askpass-path /x} {-sudo-askpass-command list}} {
+        catch {sshcomm::connection %AUTO% -host x -askpass-relay yes {*}$legacy} e
+        lappend res [string match "*can not be combined*" $e]
+    }
+    set res
+} -result {1 1 1}
+
+test $P-askpass-autoload "utils::askpass is autoloaded on first use" -body {
+    # In a fresh interpreter: the test process itself may have utils.tcl
+    # loaded already, and the dialog needs no Tk just to get defined.
+    set i [interp create]
+    set res [$i eval [list apply {file {
+        source $file
+        set before [llength [info commands ::sshcomm::utils::askpass]]
+        list $before [auto_load ::sshcomm::utils::askpass] \
+            [llength [info commands ::sshcomm::utils::askpass]]
+    }} [file rootname [info script]].tcl]]
+    interp delete $i
+    set res
+} -result {0 1 1}
+
+test $P-askpass-forwarder "forwarder adds -R and ExitOnForwardFailure" -constraints unix -body {
+    set ssh [{*}$builder -lport 3333 -rport 4444 -askpass-rport 5555 \
+                 -askpass-relay yes]
+    lassign [$ssh askpass-relay listen] lport cookie
+    list [string equal [$ssh forwarder] \
+              [list -L 3333:127.0.0.1:4444 -R 5555:127.0.0.1:$lport \
+                   -o ExitOnForwardFailure=yes]] \
+        [regexp {^[0-9a-f]{36}$} $cookie]
+} -result {1 1}
+
+test $P-askpass-forwarder-windows "no ssh -o option for plink" -body {
+    set ssh [{*}$builder -lport 3333 -rport 4444 -askpass-rport 5555 \
+                 -askpass-relay yes -sshcmd-platform windows]
+    lassign [$ssh askpass-relay listen] lport
+    string equal [$ssh forwarder] \
+        [list -L 3333:127.0.0.1:4444 -R 5555:127.0.0.1:$lport]
+} -result 1
+
+# Run the generated helper against the local listener directly (what the
+# `ssh -R` forward does in real life). Returns {exitOk stdout}.
+proc askpass-run {helper prompt} {
+    set fh [open [list | $helper $prompt 2>@1] r]
+    fconfigure $fh -blocking 0 -encoding utf-8
+    set ::apOut ""
+    fileevent $fh readable [list apply {fh {
+        append ::apOut [read $fh]
+        if {[eof $fh]} {set ::apDone 1}
+    }} $fh]
+    set g [after 10000 {set ::apDone GUARD}]
+    vwait ::apDone
+    after cancel $g
+    fconfigure $fh -blocking 1
+    list [expr {![catch {close $fh}]}] $::apOut
+}
+
+test $P-askpass-roundtrip "helper <-> local listener round trip" -constraints unix -setup {
+    set apBase [tcltest::makeDirectory askpass-base]
+    set ::apAsked {}
+    set ssh [{*}$builder -host example -askpass-relay yes \
+                 -askpass-relay-command {apply {{conn prompt} {
+                     lappend ::apAsked [list [$conn cget -host] $prompt]
+                     if {[string match *deny* $prompt]} {error denied}
+                     if {[string match *empty* $prompt]} {return ""}
+                     return "s3cret pw \u00e9\u3042"
+                 }}}]
+    lassign [$ssh askpass-relay listen] lport cookie
+} -body {
+    set res {}
+    set helper [::sshcomm::remote::askpass-install $lport $cookie $apBase]
+    lappend res [string equal $helper $::env(SUDO_ASKPASS)] \
+        [file attributes $helper -permissions] \
+        [file attributes [file dirname $helper] -permissions]
+    lappend res [askpass-run $helper "Password for \u30c6\u30b9\u30c8: "]
+    lappend res [askpass-run $helper "deny me"]
+    lappend res [askpass-run $helper "empty one"]
+    lappend res $::apAsked
+
+    # A helper holding a wrong cookie is rejected without asking anyone.
+    set ::apAsked {}
+    set bad [file join $apBase bad-helper]
+    set fh [open $bad w]
+    puts $fh [::sshcomm::remote::askpass-script $lport [string repeat 0 36]]
+    close $fh
+    file attributes $bad -permissions rwx------
+    lappend res [askpass-run $bad "who are you"] $::apAsked
+
+    ::sshcomm::remote::askpass-cleanup
+    lappend res [file exists [file dirname $helper]]
+    set res
+} -cleanup {
+    ::sshcomm::remote::askpass-cleanup
+    unset -nocomplain ::env(SUDO_ASKPASS)
+    $ssh destroy
+} -match glob -result [list 1 *700 *700 \
+               [list 1 "s3cret pw \u00e9\u3042\n"] {0 {}} {0 {}} \
+               [list [list example "Password for \u30c6\u30b9\u30c8: "] \
+                    {example {deny me}} {example {empty one}}] \
+               {0 {}} {} 0]
+
+test $P-askpass-install-foreign-dir "askpass-install refuses a directory it does not own" -constraints unix -setup {
+    set apBase [tcltest::makeDirectory askpass-base2]
+    file link -symbolic [file join $apBase sshcomm-[pid]] /
+} -body {
+    catch {::sshcomm::remote::askpass-install 1 x $apBase} e
+    list $e [file exists /askpass]
+} -cleanup {
+    file delete [file join $apBase sshcomm-[pid]]
+} -match glob -result {{*is not a directory of our own} 0}
+
+#========================================
 # Integration tests below require a live ssh connection to -remote.
 # Without -integration, stop here so the connection-free unit tests above
 # run standalone (no network, no ~/.ssh/known_hosts entry needed).
@@ -397,6 +512,96 @@ foreach remote [split $opts(remote) ,] {
 
         $ssh destroy
     }
+}
+
+#========================================
+# askpass relay and sub-connections.
+
+foreach remote [split $opts(remote) ,] {
+    set ::apAsked {}
+    set ssh [::sshcomm::connection %AUTO% -host $remote \
+                 -askpass-relay yes \
+                 -askpass-relay-command {apply {{conn prompt} {
+                     lappend ::apAsked $prompt
+                     if {[string match *deny* $prompt]} {error denied}
+                     return "s3cret pw"
+                 }}} \
+                 -strict-host-key-checking no -forwardx11 no \
+                 -remote-config $rconfig]
+    set acid [$ssh comm new]
+
+    test $P-askpass-installed-$remote "helper is installed in a private runtime dir" -body {
+        set helper [comm::comm send $acid {set ::env(SUDO_ASKPASS)}]
+        list [string equal $helper [$ssh askpass-relay path]] \
+            [string match */sshcomm-*/askpass $helper] \
+            [comm::comm send $acid [list apply {helper {
+                list [file attributes $helper -permissions] \
+                    [file attributes [file dirname $helper] -permissions]
+            }} $helper]]
+    } -match glob -result {1 1 {*700 *700}}
+
+    test $P-askpass-blocking-exec-$remote "relay works while the remote tclsh is blocked in exec" -body {
+        # This is what `sudo -A` does: run $SUDO_ASKPASS, read its stdout.
+        list [comm::comm send $acid {exec $::env(SUDO_ASKPASS) "Password for me: "}] \
+            [catch {comm::comm send $acid {exec $::env(SUDO_ASKPASS) "deny me"}}] \
+            $::apAsked
+    } -result {{s3cret pw} 1 {{Password for me: } {deny me}}}
+
+    # A stand-in for `sudo -A`: asks through $SUDO_ASKPASS, then runs the
+    # command (the tclsh) only when the password is right.
+    set fakeSudo [list sh -c {
+        pw=$("$SUDO_ASKPASS" "fake sudo: ") && [ "$pw" = "s3cret pw" ] && exec "$@"
+    } sh]
+
+    foreach ctrlmode {pipe socket} {
+        test $P-subconn-$ctrlmode-$remote "sub-connection behind an askpass prompt ($ctrlmode)" -body {
+            set ::apAsked {}
+            set sub [$ssh subconnection -launcher $fakeSudo \
+                         -control-channel $ctrlmode]
+            set subcid [$sub comm new]
+            set subpid [comm::comm send $subcid pid]
+            set res [list $::apAsked \
+                         [expr {$subpid != [comm::comm send $acid pid]}] \
+                         [comm::comm send $subcid expr 6*7] \
+                         [comm::comm send $acid expr 7*7] \
+                         [string equal [$ssh children] [list $sub]]]
+
+            lassign [$sub rchan socketpair] localSock remoteSock
+            comm::comm send $subcid [list apply {sock {
+                puts $sock from-sub; close $sock
+            }} $remoteSock]
+            lappend res [gets $localSock] [gets $localSock] [eof $localSock]
+            close $localSock
+
+            $sub destroy
+            after 500 {set ::subPump 1}; vwait ::subPump
+            lappend res [$ssh children] \
+                [comm::comm send $acid [list apply {pid {expr {![catch {exec kill -0 $pid}]}}} $subpid]]
+        } -result {{{fake sudo: }} 1 42 49 1 from-sub {} 1 {} 0}
+    }
+
+    test $P-subconn-fail-$remote "failing launcher is reported, parent stays usable" -body {
+        list [catch {$ssh subconnection -launcher false} e] \
+            [string match "*launcher failed*" $e] \
+            [$ssh children] [comm::comm send $acid expr 1+1]
+    } -result {1 1 {} 2}
+
+    test $P-subconn-parent-destroy-$remote "destroying the parent takes the sub-connections and the helper along" -body {
+        set sub [$ssh subconnection -launcher {}]
+        set subcid [$sub comm new]
+        set subpid [comm::comm send $subcid pid]
+        set helperDir [file dirname [$ssh askpass-relay path]]
+        $ssh destroy
+        set chk [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no]
+        set chkcid [$chk comm new]
+        after 500 {set ::subPump 1}; vwait ::subPump
+        set res [list [info commands $sub] \
+                     [comm::comm send $chkcid [list apply {pid {expr {![catch {exec kill -0 $pid}]}}} $subpid]] \
+                     [comm::comm send $chkcid [list file exists $helperDir]]]
+        $chk destroy
+        set res
+    } -result {{} 0 0}
 }
 
 #========================================

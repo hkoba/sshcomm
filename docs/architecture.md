@@ -235,3 +235,58 @@ Reuse of connections keyed by host name (`sshcomm.tcl:57` onward):
   there is a questioning comment in the code).
 - `sshcomm::comm host` uses this pool; `sshcomm::ssh` creates a new one every time.
 - `list-connections` / `forget host` / `forget-all`. The `connection` destructor also cleans up the pool entry.
+
+## 12. askpass relay and sub-connections
+
+### 12.1 askpass relay (`-askpass-relay yes`)
+
+Every `sudo -A` started below the remote tclsh asks the **local** process for the password.
+
+```
+local                               remote (login user)
+askpass listener  <--- ssh -R ----  helper ($SUDO_ASKPASS)  <--- sudo -A
+```
+
+1. `remote open` opens a listener on the local loopback (port 0) and creates a per-connection cookie.
+   `probe-remote-ports` finds the remote port for the `-R` forward in the same ssh run as `-rport`.
+2. `forwarder` adds `-R askpass-rport:localhost:listener-port` and `-o ExitOnForwardFailure=yes`
+   (so a remote port taken in the meantime is a connection error, not a helper talking to a stranger).
+3. After `remote setup`, `remote::askpass-install` writes the helper to
+   `$XDG_RUNTIME_DIR/sshcomm-<pid>/askpass` (directory and file mode 0700) and sets `::env(SUDO_ASKPASS)`.
+   The file holds the port and the cookie, never a password. The directory is removed when the remote tclsh exits.
+4. The helper sends the cookie and `askpass <hex prompt>`; the listener calls `-askpass-relay-command`
+   and answers `ok <hex password>` or `cancel`. Requests are served one at a time.
+
+Why `-R` and not the remote tclsh as the relay: a remote `exec sudo -A ...` blocks the remote event
+loop, and the helper must still get through. For the same reason the **local** side must be in its
+event loop while the remote command runs: call such commands through `comm send`, or through
+`remote eval` with `-control-channel socket`. A pipe-mode `remote eval` reads its reply with a blocking
+`gets` and would never answer the helper.
+
+The prompt text comes from the remote and is shown as information only; the host name in the default
+dialog is added locally. Remote `sshd` must allow remote TCP forwarding (`AllowTcpForwarding yes|remote`).
+
+### 12.2 Sub-connections (`$conn sudo`, `$conn subconnection`)
+
+```tcl
+set conn [sshcomm::connection %AUTO% -host h -askpass-relay yes]
+set root [$conn sudo]                 ;# asks the password once, through the relay
+set cid  [$root comm new]
+comm::comm send $cid {exec systemctl restart foo}
+```
+
+The remote tclsh of the parent plays the role of ssh for the second tclsh:
+
+- **Control path**: the parent hands out a raw forwarded socket (`rchan socketpair`);
+  `remote::spawn-relay` starts `{*}$launcher tclsh` and splices its stdin/stdout to that socket.
+  For the sub-connection this socket is what the ssh pipe is for a normal connection.
+- **Forwards**: the second tclsh runs the ordinary `remote::setup`, listening on a loopback port it
+  picks itself (port 0, so there is nothing to probe or to race for). `forward open` takes another raw
+  socket from the parent and has `remote::splice-connect` join it to that port; the cookie handshake
+  then runs unchanged.
+- The first line from the new tclsh is awaited with `vwait`, not a blocking `gets`: at that moment
+  `sudo` may be asking for the password through the relay.
+
+All traffic of a sub-connection passes through the event loop of the parent's remote tclsh. A long
+blocking `exec` there stalls the sub-connection for its duration, so do the heavy work in the
+sub-connection itself. `sudo` needs a sudoers setup without `requiretty`.
