@@ -55,6 +55,7 @@ namespace eval ::sshcomm {
     }
 
     variable sshPool; array set sshPool {}
+    variable lastCommID; array set lastCommID {}
     proc pooled_ssh {host args} {
 	variable sshPool
 	set vn sshPool($host)
@@ -154,6 +155,32 @@ namespace eval ::sshcomm {
         ::sshcomm::utils::askpass
     }
 
+    # Default -askpass-relay-command: ask the local user for the password a
+    # remote `sudo -A` wants. Uses the Tk dialog of utils.tcl when Tk is
+    # loaded, the controlling terminal otherwise. The host name is supplied
+    # here (trusted); $prompt comes from the remote and is only informative.
+    proc askpass-relay-ask {conn prompt} {
+        set label "\[[$conn cget -host]\] $prompt"
+        if {[info exists ::tk_version]
+            && [info commands ::sshcomm::utils::askpass] ne ""} {
+            return [::sshcomm::utils::askpass $label]
+        }
+        askpass-tty $label
+    }
+
+    proc askpass-tty label {
+        set tty [open /dev/tty r+]
+        set pw ""
+        puts -nonewline $tty $label
+        flush $tty
+        catch {exec stty -echo <@ $tty}
+        catch {gets $tty pw}
+        catch {exec stty echo <@ $tty}
+        catch {puts $tty ""}
+        close $tty
+        set pw
+    }
+
     proc close-all {fhList args} {
         #
         foreach fh $fhList {
@@ -223,6 +250,27 @@ snit::type sshcomm::connection {
     option -sudo-askpass-command ""; # tcl callback
     option -env-lang ""
 
+    # Relay the SUDO_ASKPASS requests of the remote side back to this (local)
+    # process over an `ssh -R` forward. A tiny helper script is installed in a
+    # per-user runtime directory on the remote and exported as $SUDO_ASKPASS,
+    # so every `sudo -A` started below the remote tclsh asks *here*.
+    # Mutually exclusive with the legacy -sudo* options above.
+    option -askpass-relay no
+    # Command prefix called as: {*}$cmd $connection $prompt -> password.
+    # An error or an empty result cancels the request. Default:
+    # ::sshcomm::askpass-relay-ask (Tk dialog, or the terminal).
+    option -askpass-relay-command ""
+    # Remote base directory for the helper. Default: $XDG_RUNTIME_DIR or
+    # /run/user/$UID (tmpfs); it is an error when neither exists.
+    option -askpass-relay-dir ""
+    option -askpass-rport ""; # Remote port of the -R forward (probed if empty)
+
+    # Sub-connection (see [subconnection] / [sudo]): instead of running ssh,
+    # ask the connection $options(-via) to launch `{*}$launcher $tclsh` on the
+    # remote side and to relay its stdio and forwarded sockets.
+    option -via ""
+    option -launcher ""
+
     option -debug no
     option -remote-config {}
     option -plugins {};	# EXPERIMENTAL: plugin transfer to remote; ~10y unused, untested
@@ -259,6 +307,15 @@ snit::type sshcomm::connection {
     variable myReply;	array set myReply {};	# seq -> {reply seq rcode result}
     variable myPending;	array set myPending {};	# seq -> 1 while a remote eval awaits it
     variable myLastKeepalive "";# clock seconds of the last keepalive (watchdog)
+
+    variable myAskpassServer "";# local listener the remote askpass helper reaches via -R
+    variable myAskpassLPort ""
+    variable myAskpassCookie ""
+    variable myAskpassPath "";	# remote path of the installed helper
+    variable myAskpassBusy 0;	# 1 while -askpass-relay-command is running
+    variable myAskpassQueue {};	# pending {sock prompt} requests
+    variable myChildren {};	# sub-connections created by [subconnection]
+    variable myViaReady ""
     constructor args {
 	$self configurelist $args
         if {$options(-debug)} {
@@ -277,8 +334,22 @@ snit::type sshcomm::connection {
 
     destructor {
 	set vn ::sshcomm::sshPool($options(-host))
-	if {[info exists $vn]} {
+	if {[info exists $vn] && [set $vn] eq $self} {
 	    unset $vn
+	}
+	# Sub-connections live inside this connection; they must go first.
+	foreach child $myChildren {
+	    logged_safe_do 2 $child destroy
+	}
+	if {$options(-via) ne ""} {
+	    logged_safe_do 3 $options(-via) child-forget $self
+	}
+	if {$myAskpassServer ne ""} {
+	    logged_safe_do 2 close $myAskpassServer
+	    set myAskpassServer ""
+	    foreach item $myAskpassQueue {
+		catch {close [lindex $item 0]}
+	    }
 	}
 	if {$mySSH ne ""} {
 	    foreach cid [$self comm list] {
@@ -300,7 +371,9 @@ snit::type sshcomm::connection {
 		# its forwarded channels, so a plain blocking [close $mySSH]
 		# would wait forever. Reap the ssh child explicitly. (Unix only;
 		# socket mode is a unix feature. SIGTERM, then close.)
-		logged_safe_do 2 exec kill {*}$sshpids
+		if {$sshpids ne ""} {
+		    logged_safe_do 2 exec kill {*}$sshpids
+		}
 	    } else {
 		logged_safe_do 2 puts $myCtrlChan "exit"
 		logged_safe_do 2 flush $myCtrlChan
@@ -340,9 +413,27 @@ snit::type sshcomm::connection {
 	    && $options(-remote-stderr) ne "channel"} {
 	    error "-on-remote-stderr requires -remote-stderr channel"
 	}
+	if {$options(-askpass-relay)} {
+	    if {$options(-sudo) || $options(-sudo-askpass-path) ne ""
+		|| $options(-sudo-askpass-command) ne ""} {
+		error "-askpass-relay can not be combined with\
+		       -sudo, -sudo-askpass-path nor -sudo-askpass-command"
+	    }
+	    if {$options(-via) ne ""} {
+		error "-askpass-relay belongs to the parent connection,\
+		       not to a sub-connection (-via)"
+	    }
+	}
+	if {$options(-via) ne "" && $options(-sudo)} {
+	    error "-sudo can not be combined with -via (use -launcher)"
+	}
 	$self remote open $options(-host)
 	$self remote prereq
 	$self remote setup {*}$args
+	if {$options(-askpass-relay)} {
+	    $self askpass-relay install
+	}
+	set mySSH
     }
 
     option -wait-after-probe 150
@@ -350,8 +441,22 @@ snit::type sshcomm::connection {
 	if {$host eq ""} {
 	    set host $options(-host)
 	}
+	if {$options(-via) ne ""} {
+	    return [$self via open]
+	}
+	# Remote ports that must be known before ssh starts (-L / -R targets).
+	# Probe all the missing ones in a single ssh run.
+	set need {}
 	if {$options(-rport) eq ""} {
-	    set options(-rport) [$self probe-remote-port $host]
+	    lappend need -rport
+	}
+	if {$options(-askpass-relay) && $options(-askpass-rport) eq ""} {
+	    lappend need -askpass-rport
+	}
+	if {[llength $need]} {
+	    foreach name $need port [$self probe-remote-ports $host [llength $need]] {
+		set options($name) $port
+	    }
 	    if {$options(-wait-after-probe) ne ""} {
 		# XXX: event loop
 		after $options(-wait-after-probe)
@@ -359,6 +464,9 @@ snit::type sshcomm::connection {
 	}
 	if {$options(-lport) in {"" 0}} {
 	    set options(-lport) [::sshcomm::probe-port]
+	}
+	if {$options(-askpass-relay)} {
+	    $self askpass-relay listen
 	}
 	
 	set cmd [$self sshcmd {*}[$self forwarder] \
@@ -593,14 +701,27 @@ snit::type sshcomm::connection {
 	    fconfigure stderr -buffering line
 	}
 	$self remote redefine
-        $self remote puts [list ::sshcomm::remote::setup $options(-rport) \
-                               {*}$options(-remote-config) {*}$args]
+	set rport $options(-rport)
+	set rconfig $options(-remote-config)
+	if {$options(-via) ne ""} {
+	    # A sub-connection is reached only through its parent's remote
+	    # tclsh, on the remote loopback: let the server pick a free port
+	    # itself (no probe, no race) and listen on loopback only.
+	    if {$rport eq ""} {
+		set rport 0
+	    }
+	    lappend rconfig -listen-addr 127.0.0.1
+	}
+        $self remote puts [list ::sshcomm::remote::setup $rport \
+                               {*}$rconfig {*}$args]
         set line [$self remote lread]
         ::sshcomm::dlog 3 remote::setup result $line
 	# XXX: Should record remote pid
-	if {$line ne "OK port $options(-rport)"} {
+	if {![regexp {^OK port (\d+)$} $line -> port]
+	    || ($rport != 0 && $port != $rport)} {
 	    error "Unknown result: $line"
 	}
+	set options(-rport) $port
 	if {$options(-control-channel) eq "socket"} {
 	    # Hand control off to a dedicated socket while the pipe is still
 	    # quiet (no async handler yet, first keepalive is 30s away), then let
@@ -683,7 +804,7 @@ snit::type sshcomm::connection {
         $self remote eval [list ::sshcomm::remote::cookie-add $cookie $spec]
 
 	# [2] Open forwarding socket
-	set sock [socket $options(-localhost) $options(-lport)]
+	set sock [$self forward open]
 	::sshcomm::dlog 3 new forward localSock $sock opened for $options(-host)
 
 	# [3] Send the cookie. Without it, remote will reject connection.
@@ -694,7 +815,196 @@ snit::type sshcomm::connection {
         set sock
     }
 
-    variable myLastCommID 0
+    # A fresh byte stream to the remote server socket: through the ssh -L
+    # forward, or (sub-connection) through a raw channel of the parent which
+    # the parent's remote tclsh splices to our server on the remote loopback.
+    method {forward open} {} {
+	if {$options(-via) eq ""} {
+	    return [socket $options(-localhost) $options(-lport)]
+	}
+	lassign [$options(-via) rchan socketpair] localSock remoteSock
+	$options(-via) remote eval \
+	    [list ::sshcomm::remote::splice-connect $remoteSock \
+		 127.0.0.1 $options(-rport)]
+	set localSock
+    }
+
+    #========================================
+    # Sub-connections: a second tclsh on the same remote host, launched by
+    # the remote tclsh of this connection (typically through `sudo -A`).
+
+    # $conn subconnection ?-launcher cmdPrefix? ?connection options...?
+    method subconnection args {
+	set child [::sshcomm::connection %AUTO% -host $options(-host) \
+		       -tclsh $options(-tclsh) \
+		       -remote-config $options(-remote-config) \
+		       {*}$args -via $self]
+	lappend myChildren $child
+	set child
+    }
+
+    # $conn sudo ?-user name? ?connection options...?
+    # A root (or -user) tclsh on the remote host. The password, if sudo
+    # wants one, is asked through -askpass-relay.
+    method sudo args {
+	set launcher [list sudo -A]
+	if {[dict exists $args -user]} {
+	    lappend launcher -u [dict get $args -user]
+	    set args [dict remove $args -user]
+	}
+	$self subconnection -launcher $launcher {*}$args
+    }
+
+    method children {} {
+	set myChildren
+    }
+
+    method child-forget child {
+	set i [lsearch -exact $myChildren $child]
+	if {$i >= 0} {
+	    set myChildren [lreplace $myChildren $i $i]
+	}
+    }
+
+    # [remote open] of a sub-connection.
+    method {via open} {} {
+	set via $options(-via)
+	lassign [$via rchan socketpair] localSock remoteSock
+	set cmd [list {*}$options(-launcher) $options(-tclsh)]
+	::sshcomm::dlog 2 via open $cmd
+	$via remote eval [list ::sshcomm::remote::spawn-relay $remoteSock $cmd]
+
+	set mySSH $localSock
+	set myCtrlChan $mySSH
+	fconfigure $mySSH -buffering line -encoding utf-8 -translation lf
+	puts $mySSH {
+	    fconfigure stdin -encoding utf-8
+	    fconfigure stdout -encoding utf-8 -buffering line
+	    puts [list sshcomm-ready [pid]]
+	}
+	flush $mySSH
+
+	# The launcher may be asking for a password right now, and that
+	# question arrives through *our* event loop (askpass relay). So wait
+	# for the first line with vwait, never with a blocking [gets].
+	set vn [myvar myViaReady]
+	fconfigure $mySSH -blocking 0
+	set ready 0
+	while {!$ready} {
+	    if {[gets $mySSH line] >= 0} {
+		if {[string match "sshcomm-ready *" $line]} {
+		    set ready 1
+		} else {
+		    ::sshcomm::dlog 2 via open: ignored $line
+		}
+	    } elseif {[eof $mySSH]} {
+		break
+	    } else {
+		set $vn ""
+		fileevent $mySSH readable [list set $vn 1]
+		vwait $vn
+		fileevent $mySSH readable {}
+	    }
+	}
+	if {!$ready} {
+	    catch {close $mySSH}
+	    set mySSH ""
+	    set myCtrlChan ""
+	    error "sub-connection launcher failed on $options(-host): $cmd"
+	}
+	fconfigure $mySSH -blocking 1
+	::sshcomm::dlog 2 via open ok $options(-host) $line
+	set mySSH
+    }
+
+    #========================================
+    # askpass relay (local side). See -askpass-relay.
+
+    # Open the local listener. Returns {port cookie}.
+    method {askpass-relay listen} {} {
+	if {$myAskpassServer eq ""} {
+	    set myAskpassCookie [::sshcomm::gen-cookie]
+	    set myAskpassServer [socket -server [mymethod askpass-relay accept] \
+				     -myaddr $options(-localhost) 0]
+	    set myAskpassLPort [lindex [fconfigure $myAskpassServer -sockname] end]
+	}
+	list $myAskpassLPort $myAskpassCookie
+    }
+
+    # Install the helper script on the remote and export SUDO_ASKPASS there.
+    method {askpass-relay install} {} {
+	set myAskpassPath [$self remote eval \
+			       [list ::sshcomm::remote::askpass-install \
+				    $options(-askpass-rport) $myAskpassCookie \
+				    $options(-askpass-relay-dir)]]
+    }
+
+    method {askpass-relay path} {} {
+	set myAskpassPath
+    }
+
+    # Protocol (line based): cookie, then "askpass <hex of utf-8 prompt>".
+    # Reply: "ok <hex of utf-8 password>" or "cancel". Both request lines are
+    # read without blocking, length-capped and with a timeout.
+    method {askpass-relay accept} {sock addr port} {
+	::sshcomm::dlog 3 askpass-relay connection from $addr:$port
+	::sshcomm::remote::read-cookie $sock \
+	    [mymethod askpass-relay got-cookie $sock]
+    }
+
+    method {askpass-relay got-cookie} {sock status cookie} {
+	if {$status ne "ok" || $cookie ne $myAskpassCookie} {
+	    ::sshcomm::dlog 1 askpass-relay rejected $options(-host) $status
+	    catch {close $sock}
+	    return
+	}
+	::sshcomm::remote::read-cookie $sock \
+	    [mymethod askpass-relay got-request $sock] 65536
+    }
+
+    method {askpass-relay got-request} {sock status line} {
+	if {$status ne "ok" || ![regexp {^askpass ([0-9a-f]*)$} $line -> hex]} {
+	    ::sshcomm::dlog 1 askpass-relay bad request $options(-host) $status
+	    catch {close $sock}
+	    return
+	}
+	set prompt [encoding convertfrom utf-8 [binary format H* $hex]]
+	lappend myAskpassQueue [list $sock $prompt]
+	$self askpass-relay pump
+    }
+
+    # Serve the queued requests one at a time: the callback usually runs a
+    # nested event loop (a dialog), during which more requests may arrive.
+    method {askpass-relay pump} {} {
+	if {$myAskpassBusy} return
+	set myAskpassBusy 1
+	while {[llength $myAskpassQueue]} {
+	    set myAskpassQueue [lassign $myAskpassQueue item]
+	    lassign $item sock prompt
+	    ::sshcomm::dlog 2 askpass-relay asking $options(-host) $prompt
+	    set cmd $options(-askpass-relay-command)
+	    if {$cmd eq ""} {
+		set cmd ::sshcomm::askpass-relay-ask
+	    }
+	    set reply cancel
+	    if {[catch {uplevel #0 [list {*}$cmd $self $prompt]} pw]} {
+		::sshcomm::dlog 1 askpass-relay command error $options(-host) $pw
+	    } elseif {$pw ne ""} {
+		binary scan [encoding convertto utf-8 $pw] H* hex
+		set reply "ok $hex"
+		unset hex
+	    }
+	    unset pw
+	    catch {
+		fconfigure $sock -blocking 1 -translation lf
+		puts $sock $reply
+		close $sock
+	    }
+	    unset reply
+	}
+	set myAskpassBusy 0
+    }
+
     variable myCommDict; array set myCommDict {}
     method {comm new} {} {
 
@@ -717,7 +1027,10 @@ snit::type sshcomm::connection {
 
 	set chan ::comm::comm; # XXX: ok??
 	::comm::comm new $sock
-	set cid [list [incr myLastCommID] $options(-host)]
+	# The counter is shared by all the connections to a host (including
+	# sub-connections): comm ids must be unique process-wide.
+	set cid [list [incr ::sshcomm::lastCommID($options(-host))] \
+		     $options(-host)]
 	set myCommDict($cid) $sock
 
 	::comm::commNewConn $chan $cid $sock
@@ -756,21 +1069,50 @@ snit::type sshcomm::connection {
     #========================================
 
     method forwarder {} {
-	list -L $options(-lport):$options(-localhost):$options(-rport)
+	set fw [list -L $options(-lport):$options(-localhost):$options(-rport)]
+	if {$options(-askpass-relay)} {
+	    lappend fw -R \
+		$options(-askpass-rport):$options(-localhost):$myAskpassLPort
+	    set platform $options(-sshcmd-platform)
+	    if {$platform eq ""} {
+		set platform $::tcl_platform(platform)
+	    }
+	    if {$platform ne "windows"} {
+		# Without this, ssh only warns when the remote port was taken
+		# in the meantime, and the helper would talk to a stranger.
+		lappend fw -o ExitOnForwardFailure=yes
+	    }
+	}
+	set fw
     }
 
     method probe-remote-port host {
+	lindex [$self probe-remote-ports $host 1] 0
+    }
+
+    # Find $count distinct free ports on the remote, in one ssh run.
+    method probe-remote-ports {host {count 1}} {
 	sshcomm::varbackup old options(-forwardx11) no
-	set probe [list [info body sshcomm::probe-port]]
 	set cmd [$self sshcmd {*}$host]
-        lappend cmd $options(-tclsh) << [subst -nocommand {
-	    puts [apply [list {} $probe]]
-	}]
-	::sshcomm::dlog 2 probe-remote-port $cmd
+        lappend cmd $options(-tclsh) << [format {
+	    set socks {}
+	    set ports {}
+	    for {set i 0} {$i < %d} {incr i} {
+		set s [socket -server {apply {args {}}} 0]
+		lappend socks $s
+		lappend ports [lindex [fconfigure $s -sockname] end]
+	    }
+	    foreach s $socks {close $s}
+	    puts $ports
+	} $count]
+	::sshcomm::dlog 2 probe-remote-ports $cmd
 	update
-	set rport [lindex [split [exec -ignorestderr {*}$cmd] \n] end]
+	set ports [lindex [split [exec -ignorestderr {*}$cmd] \n] end]
 	update idletask
-	set rport
+	if {[llength $ports] != $count} {
+	    error "Can't probe remote ports on $host: $ports"
+	}
+	set ports
     }
 
     method sshcmd args {
@@ -1012,6 +1354,12 @@ namespace eval ::sshcomm::remote {
     # Defaults to stdout (the SSH pipe); rebound to the control socket by
     # [accept__control] after the Phase 3 handoff.
     variable ctrlOut stdout
+
+    # Directory of the installed askpass helper (removed at exit), if any.
+    variable askpassDir ""
+
+    # Half-closed state of the [splice]d channel pairs.
+    variable spliceState; array set spliceState {}
 }
 
 proc ::sshcomm::remote::x args {
@@ -1029,7 +1377,16 @@ proc ::sshcomm::remote::setup {port args} {
 #	exit
 #    }}]
 
-    variable myServerSock [x socket -server [namespace current]::accept $port]
+    set sockOpts {}
+    if {[set addr [cget -listen-addr ""]] ne ""} {
+	lappend sockOpts -myaddr $addr
+    }
+    variable myServerSock [x socket -server [namespace current]::accept \
+			       {*}$sockOpts $port]
+    if {$port == 0} {
+	# The caller let us pick: report the port we really got.
+	set port [lindex [fconfigure $myServerSock -sockname] end]
+    }
 
     x after 30000 [list [namespace current]::keepalive 30000]
     x fileevent stdin readable [list [namespace current]::control stdin]
@@ -1158,6 +1515,135 @@ proc ::sshcomm::remote::accept__control {sock addr port} {
     puts $sock [list control ready [pid]]
     flush $sock
     dputs "control channel handoff: stdin released, ctrlOut=$sock"
+}
+
+#========================================
+# askpass relay (remote side). See the -askpass-relay option.
+
+# The per-user runtime directory (a tmpfs under systemd-logind).
+proc ::sshcomm::remote::askpass-basedir {} {
+    set candidates {}
+    if {[info exists ::env(XDG_RUNTIME_DIR)] && $::env(XDG_RUNTIME_DIR) ne ""} {
+	lappend candidates $::env(XDG_RUNTIME_DIR)
+    }
+    if {![catch {exec id -u} uid]} {
+	lappend candidates /run/user/$uid
+    }
+    foreach dir $candidates {
+	if {[file isdirectory $dir] && [file owned $dir] && [file writable $dir]} {
+	    return $dir
+	}
+    }
+    error "askpass-relay: no per-user runtime directory (\$XDG_RUNTIME_DIR\
+	   or /run/user/UID) on [info hostname]. Specify -askpass-relay-dir"
+}
+
+# Write the helper into $basedir/sshcomm-<pid>/askpass (0700 dir, 0700 file)
+# and export it as SUDO_ASKPASS. The file holds the relay port and a cookie,
+# never a password. Returns the helper path.
+proc ::sshcomm::remote::askpass-install {port cookie {basedir ""}} {
+    variable askpassDir
+    if {$basedir eq ""} {
+	set basedir [askpass-basedir]
+    }
+    set dir [file join $basedir sshcomm-[pid]]
+    file mkdir $dir
+    # $basedir may be a shared place like /tmp when given explicitly: make
+    # sure nobody else prepared this directory (or a symlink) for us.
+    file lstat $dir st
+    if {$st(type) ne "directory" || ![file owned $dir]} {
+	error "askpass-relay: $dir is not a directory of our own"
+    }
+    file attributes $dir -permissions rwx------
+    set path [file join $dir askpass]
+    file delete -- $path
+    # 448 == 0700 (spelled in decimal: Tcl 9 no longer reads 0700 as octal).
+    set fh [open $path {WRONLY CREAT EXCL} 448]
+    puts $fh [askpass-script $port $cookie]
+    close $fh
+    set askpassDir $dir
+    set ::env(SUDO_ASKPASS) $path
+    trace add execution ::exit enter [namespace current]::askpass-cleanup
+    dputs "askpass helper installed: $path"
+    set path
+}
+
+proc ::sshcomm::remote::askpass-cleanup args {
+    variable askpassDir
+    if {$askpassDir ne ""} {
+	catch {file delete -force -- $askpassDir}
+	set askpassDir ""
+    }
+}
+
+# The helper sudo runs as "$SUDO_ASKPASS prompt". It does not involve the
+# remote tclsh at all (which may be blocked in [exec sudo ...]): it connects
+# to the `ssh -R` forward and so talks to the local side directly.
+proc ::sshcomm::remote::askpass-script {port cookie} {
+    string map [list @TCLSH@ [info nameofexecutable] \
+		    @PORT@ $port @COOKIE@ $cookie] {#!@TCLSH@
+# Generated by sshcomm (-askpass-relay). Removed when the connection ends.
+if {[catch {
+    binary scan [encoding convertto utf-8 [lindex $argv 0]] H* hex
+    set s [socket 127.0.0.1 @PORT@]
+    fconfigure $s -translation lf -buffering line
+    puts $s @COOKIE@
+    puts $s "askpass $hex"
+    set reply [string trim [gets $s]]
+    close $s
+} err]} {
+    puts stderr "sshcomm askpass-relay: $err"
+    exit 1
+}
+if {![regexp {^ok ([0-9a-f]+)$} $reply -> hex]} {
+    exit 1
+}
+fconfigure stdout -translation binary
+puts -nonewline stdout [binary format H* $hex]\n
+exit 0}
+}
+
+#========================================
+# Sub-connection support: this tclsh plays the role of ssh for another tclsh
+# on the same host (see [sshcomm::connection subconnection]).
+
+# Launch $cmd and connect its stdin/stdout to $sock (a raw forwarded socket).
+proc ::sshcomm::remote::spawn-relay {sock cmd} {
+    set pipe [open [list | {*}$cmd 2>@ stderr] r+]
+    dputs "spawn-relay: $cmd -> $pipe pid [pid $pipe]"
+    splice $sock $pipe
+    pid $pipe
+}
+
+# Connect $sock (a raw forwarded socket) to a server on this host.
+proc ::sshcomm::remote::splice-connect {sock host port} {
+    set peer [socket $host $port]
+    splice $sock $peer
+    set peer
+}
+
+# Copy both ways between two channels, in the background. EOF of one
+# direction half-closes the other end; both are closed when both are done.
+proc ::sshcomm::remote::splice {a b} {
+    variable spliceState
+    foreach ch [list $a $b] {
+	fconfigure $ch -translation binary -blocking 0 -buffering none
+    }
+    set spliceState($a,$b) 2
+    fcopy $a $b -command [list [namespace current]::splice-done $a $b $a $b]
+    fcopy $b $a -command [list [namespace current]::splice-done $a $b $b $a]
+}
+
+proc ::sshcomm::remote::splice-done {a b from to args} {
+    variable spliceState
+    set vn spliceState($a,$b)
+    if {![info exists $vn]} return
+    dputs "splice-done: $from -> $to $args"
+    if {[incr $vn -1] > 0 && ![catch {chan close $to write}]} return
+    unset $vn
+    foreach ch [list $a $b] {
+	catch {close $ch}
+    }
 }
 
 proc ::sshcomm::remote::cookie-add {cookie {spec "comm"}} {

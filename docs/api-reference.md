@@ -51,6 +51,12 @@ From `sshcomm.tcl:172` onward. Extracted from the `option` declarations (with de
 | `-sudo` | `no` | Launch tclsh on the remote via `sudo`. |
 | `-sudo-askpass-path` | `""` | Path to an external askpass helper (→ `SUDO_ASKPASS` + `sudo -A`). |
 | `-sudo-askpass-command` | `""` | A Tcl callback that returns the password (→ `sudo -S`). |
+| `-askpass-relay` | `no` | Relay the remote side's `SUDO_ASKPASS` requests to the local process over `ssh -R` ([architecture.md](architecture.md) §12). Cannot be combined with the three legacy `-sudo*` options above. |
+| `-askpass-relay-command` | `""` | Command prefix called as `{*}$cmd $connection $prompt`; returns the password. An error or an empty result cancels the request. Default: `::sshcomm::askpass-relay-ask` (Tk dialog when Tk and `utils.tcl` are loaded, the terminal otherwise). |
+| `-askpass-relay-dir` | `""` | Remote base directory for the helper script. Default: `$XDG_RUNTIME_DIR`, then `/run/user/$UID`; an error when neither exists. |
+| `-askpass-rport` | `""` | Remote port of the `-R` forward (probed together with `-rport` when empty). |
+| `-via` | `""` | Parent connection of a sub-connection. Set by `subconnection` / `sudo`; not meant to be given by hand. |
+| `-launcher` | `""` | Command prefix put before the tclsh of a sub-connection (e.g. `sudo -A`). |
 | `-env-lang` | `""` | The remote `LANG` environment variable. |
 | `-debug` | `no` | Enables all debugging features (see below). |
 | `-remote-config` | `{}` | Configuration passed to the remote `remote::setup` (e.g. `-verbose yes`). |
@@ -95,6 +101,11 @@ Setting `-debug` to true:
 | `remote eval command` | `:321` | Synchronous RPC over the control channel (poor man's RPC). |
 | `rchan open cid fileName` | `:618` | **[experimental]** Streams a remote file to the local side (`r` only). |
 | `rchan socketpair` | `:649` | **[experimental]** Creates a raw socket pair. |
+| `sudo ?-user name? ?options?` | — | Starts a second tclsh on the remote through `sudo -A` and returns it as a sub-connection: a full `sshcomm::connection` (`comm new`, `rchan`, `remote eval`, `-control-channel`, ...). |
+| `subconnection ?-launcher prefix? ?options?` | — | The generic form of `sudo`: runs `{*}$prefix tclsh` below the remote tclsh. |
+| `children` | — | The live sub-connections. They are destroyed together with their parent. |
+| `askpass-relay path` | — | Remote path of the installed helper (the value of the remote `$SUDO_ASKPASS`). |
+| `probe-remote-ports host ?count?` | — | Finds `count` distinct free remote ports in one ssh run. |
 
 ## 4. Code Transfer API
 
