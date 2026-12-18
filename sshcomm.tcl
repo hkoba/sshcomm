@@ -155,14 +155,25 @@ namespace eval ::sshcomm {
         ::sshcomm::utils::askpass
     }
 
+    # ::sshcomm::utils::askpass (the Tk password dialog) lives in utils.tcl,
+    # which is not loaded by default. Register it with Tcl's standard
+    # autoloader, so that the first call sources utils.tcl from next to this
+    # file. Works the same whether sshcomm came from [package require] or a
+    # plain [source], and needs neither a tclIndex nor an auto_path entry.
+    if {[info commands ::sshcomm::utils::askpass] eq ""} {
+        set ::auto_index(::sshcomm::utils::askpass) \
+            [list source [file join [file dirname \
+                                         [file normalize [info script]]] utils.tcl]]
+    }
+
     # Default -askpass-relay-command: ask the local user for the password a
-    # remote `sudo -A` wants. Uses the Tk dialog of utils.tcl when Tk is
-    # loaded, the controlling terminal otherwise. The host name is supplied
-    # here (trusted); $prompt comes from the remote and is only informative.
+    # remote `sudo -A` wants. Uses the Tk dialog of utils.tcl (autoloaded)
+    # when Tk is loaded, the controlling terminal otherwise. The host name is
+    # supplied here (trusted); $prompt comes from the remote and is only
+    # informative.
     proc askpass-relay-ask {conn prompt} {
         set label "\[[$conn cget -host]\] $prompt"
-        if {[info exists ::tk_version]
-            && [info commands ::sshcomm::utils::askpass] ne ""} {
+        if {[info exists ::tk_version]} {
             return [::sshcomm::utils::askpass $label]
         }
         askpass-tty $label

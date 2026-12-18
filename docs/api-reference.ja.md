@@ -52,7 +52,7 @@ comm::comm send -async $c2 {script...}
 | `-sudo-askpass-path` | `""` | 外部 askpass ヘルパのパス（→ `SUDO_ASKPASS` + `sudo -A`）|
 | `-sudo-askpass-command` | `""` | パスワードを返す Tcl コールバック（→ `sudo -S`）|
 | `-askpass-relay` | `no` | リモート側の `SUDO_ASKPASS` 問い合わせを `ssh -R` 経由でローカルへ中継する（[architecture.md](architecture.ja.md) §12）。上の旧 `-sudo*` 3 オプションとは併用不可 |
-| `-askpass-relay-command` | `""` | `{*}$cmd $connection $prompt` の形で呼ばれ、パスワードを返すコマンドプレフィックス。エラーまたは空文字列はキャンセル扱い。既定は `::sshcomm::askpass-relay-ask`（Tk と `utils.tcl` があれば Tk ダイアログ、無ければ端末）|
+| `-askpass-relay-command` | `""` | `{*}$cmd $connection $prompt` の形で呼ばれ、パスワードを返すコマンドプレフィックス。エラーまたは空文字列はキャンセル扱い。既定は `::sshcomm::askpass-relay-ask`（Tk がロード済みなら `::sshcomm::utils::askpass` のダイアログ。`utils.tcl` から autoload される。無ければ端末）|
 | `-askpass-relay-dir` | `""` | ヘルパースクリプトを置くリモートの親ディレクトリ。既定は `$XDG_RUNTIME_DIR`、次に `/run/user/$UID`。どちらも無ければエラー |
 | `-askpass-rport` | `""` | `-R` フォワードのリモート側ポート（空なら `-rport` と一緒に探索）|
 | `-via` | `""` | サブ接続の親 connection。`subconnection` / `sudo` が設定する（手で指定するものではない）|
@@ -145,7 +145,8 @@ $cid d bark          ;# => Hachi barks.
 ## 6. ユーティリティ API（`::sshcomm::utils`、`utils.tcl`）
 
 > 注意: `pkgIndex.tcl` は `sshcomm.tcl` のみをロードする。`utils.tcl` を使うには
-> 別途 `source` が必要（`sshcomm.tcl` の `askpass-helper` は `::sshcomm::utils::askpass` に依存）。
+> 別途 `source` が必要。例外は `::sshcomm::utils::askpass` で、`sshcomm.tcl` が Tcl 標準の autoload
+> （`::auto_index`）に登録するため、最初の呼び出しで `utils.tcl` が自動的に `source` される。
 
 代表的なもの（`utils.tcl`）:
 
@@ -155,7 +156,7 @@ $cid d bark          ;# => Hachi barks.
   `write_file_lines` / `append_file` / `file-has` / `filelist-having` / `for-chan-line`
 - その他: `scope_guard`（unset トレースで後始末）/ `shell-quote-string` /
   `catch-exec` / `catch-exec-noerror` / `default` / `is-empty` / `text-of-list-of-list`
-- GUI: `askpass`（Tk のパスワード入力ダイアログ）
+- GUI: `askpass`（Tk のパスワード入力ダイアログ。`Show` チェックボタンで表示・非表示を切り替え。キャンセル時は空文字列）
 - sudo 連携: `create-echopass`（`SUDO_ASKPASS` 用の使い捨てスクリプト生成）
 
 ## 7. 非推奨 API（`sshcomm.tcl:906`〜）
