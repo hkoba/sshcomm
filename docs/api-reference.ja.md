@@ -42,7 +42,7 @@ comm::comm send -async $c2 {script...}
 | `-host` | `""` | 接続先。`host` または `host:port`。**リスト指定可**（最後の要素がホスト、手前は追加 ssh 引数として扱われる）|
 | `-lport` | `""` | ローカル転送ポート（空/0なら自動探索）|
 | `-rport` | `""` | リモート転送ポート（空なら自動探索）|
-| `-localhost` | `127.0.0.1` | フォワード先ローカルアドレス（IPv6 回避のため IPv4 既定）|
+| `-localhost` | `127.0.0.1` | フォワードに使うループバックアドレス（IPv6 回避のため IPv4 既定）。ローカルの接続先、`-L` のリモート側転送先、およびリモートサーバの既定の待ち受けアドレスになる |
 | `-sshcmd` | `""` | ssh コマンドを明示指定（指定時はプラットフォーム分岐をスキップ）|
 | `-ssh-args` | `""` | フォワーダとホストの間に挿入する追加引数（ブランチ `15-ssh-args` で追加）|
 | `-ssh-verbose` | `no` | `ssh -v`（および `2>@ stderr`）|
@@ -59,7 +59,7 @@ comm::comm send -async $c2 {script...}
 | `-launcher` | `""` | サブ接続の tclsh の前に置くコマンドプレフィックス（例: `sudo -A`）|
 | `-env-lang` | `""` | リモートの `LANG` 環境変数 |
 | `-debug` | `no` | 全デバッグ機能を有効化（後述）|
-| `-remote-config` | `{}` | リモート `remote::setup` へ渡す設定（例: `-verbose yes`）|
+| `-remote-config` | `{}` | リモート `remote::setup` へ渡す設定（例: `-verbose yes`）。`-listen-addr addr` でリモートサーバの待ち受けアドレスを指定できる。省略時は `-localhost` と同じ（ループバックのみ）。`-listen-addr *` で全インターフェイス（旧挙動）|
 | `-plugins` | `{}` | **【実験的】** リモートへ転送する追加プラグイン名前空間（~10年未使用・テスト免除）|
 | `-wait-after-probe` | `150` | ポート探索後の待機（ms）|
 | `-sshcmd-platform` | `""` | `unix`/`windows`/`gcloud` を明示（既定は `tcl_platform`）|
@@ -105,7 +105,8 @@ comm::comm send -async $c2 {script...}
 | `subconnection ?-launcher prefix? ?options?` | — | `sudo` の汎用形。リモート tclsh の下で `{*}$prefix tclsh` を起動する |
 | `children` | — | 生きているサブ接続の一覧。親の destroy 時に一緒に破棄される |
 | `askpass-relay path` | — | 設置済みヘルパーのリモートパス（リモートの `$SUDO_ASKPASS` の値）|
-| `probe-remote-ports host ?count?` | — | リモートの空きポートを 1 回の ssh 実行で `count` 個探す |
+| `probe-remote-ports host ?count?` | — | リモートの空きポートを 1 回の ssh 実行で `count` 個探す（実際に待ち受けるアドレス上で確かめる）|
+| `remote-config ?args?` | — | `remote::setup` に渡す実効設定を返す（`-listen-addr` の既定値を補う）|
 
 ## 4. コード転送 API
 

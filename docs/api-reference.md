@@ -42,7 +42,7 @@ From `sshcomm.tcl:172` onward. Extracted from the `option` declarations (with de
 | `-host` | `""` | The connection target. `host` or `host:port`. **A list is allowed** (the last element is the host, and the preceding elements are treated as additional ssh arguments). |
 | `-lport` | `""` | Local forwarding port (auto-discovered if empty/0). |
 | `-rport` | `""` | Remote forwarding port (auto-discovered if empty). |
-| `-localhost` | `127.0.0.1` | The local address to forward to (defaults to IPv4 to avoid IPv6). |
+| `-localhost` | `127.0.0.1` | The loopback address used for forwarding (defaults to IPv4 to avoid IPv6): what the local side connects to, the remote-side destination of `-L`, and the default listen address of the remote server. |
 | `-sshcmd` | `""` | Explicitly specify the ssh command (skips the platform branching when set). |
 | `-ssh-args` | `""` | Additional arguments inserted between the forwarder and the host (added on branch `15-ssh-args`). |
 | `-ssh-verbose` | `no` | `ssh -v` (and `2>@ stderr`). |
@@ -59,7 +59,7 @@ From `sshcomm.tcl:172` onward. Extracted from the `option` declarations (with de
 | `-launcher` | `""` | Command prefix put before the tclsh of a sub-connection (e.g. `sudo -A`). |
 | `-env-lang` | `""` | The remote `LANG` environment variable. |
 | `-debug` | `no` | Enables all debugging features (see below). |
-| `-remote-config` | `{}` | Configuration passed to the remote `remote::setup` (e.g. `-verbose yes`). |
+| `-remote-config` | `{}` | Configuration passed to the remote `remote::setup` (e.g. `-verbose yes`). `-listen-addr addr` sets the address the remote server listens on; when omitted it is the same as `-localhost` (loopback only). `-listen-addr *` listens on every interface (the old behavior). |
 | `-plugins` | `{}` | **[experimental]** Additional plugin namespaces to transfer to the remote (unused for ~10 years; exempt from testing). |
 | `-wait-after-probe` | `150` | Wait after port discovery (ms). |
 | `-sshcmd-platform` | `""` | Explicitly specify `unix`/`windows`/`gcloud` (defaults to `tcl_platform`). |
@@ -105,7 +105,8 @@ Setting `-debug` to true:
 | `subconnection ?-launcher prefix? ?options?` | — | The generic form of `sudo`: runs `{*}$prefix tclsh` below the remote tclsh. |
 | `children` | — | The live sub-connections. They are destroyed together with their parent. |
 | `askpass-relay path` | — | Remote path of the installed helper (the value of the remote `$SUDO_ASKPASS`). |
-| `probe-remote-ports host ?count?` | — | Finds `count` distinct free remote ports in one ssh run. |
+| `probe-remote-ports host ?count?` | — | Finds `count` distinct free remote ports in one ssh run (probed on the address the server will listen on). |
+| `remote-config ?args?` | — | Returns the effective configuration for `remote::setup` (fills in the default `-listen-addr`). |
 
 ## 4. Code Transfer API
 
