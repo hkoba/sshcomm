@@ -56,6 +56,7 @@ comm::comm send -async $c2 {script...}
 | `-askpass-relay-dir` | `""` | ヘルパースクリプトを置くリモートの親ディレクトリ。既定は `$XDG_RUNTIME_DIR`、次に `/run/user/$UID`。どちらも無ければエラー |
 | `-askpass-rport` | `""` | `-R` フォワードのリモート側ポート（空なら `-rport` と一緒に探索）|
 | `-on-disconnect` | `none` | 接続が切れたときのリモート側の動作。`none`: 何もしない。`hup`: 監視プロセスが ssh セッションに残った全プロセスへ SIGHUP を送り、`sshd-session` が残らないようにする（[architecture.md](architecture.ja.md) §13）。Linux 専用。サブ接続に引き継がれる |
+| `-destroy-timeout` | `3000` | pipe モードで、`destroy` がリモート側の自発的な終了を待つ時間（ms）。過ぎたら ssh クライアントを終了させる。ssh が自分では終われない場合（リモートのバックグラウンド子プロセスがセッションを握っている、`rchan socketpair` のソケットが開いたまま）でも `destroy` が戻るようになった。何も残っていない接続では待たない |
 | `-via` | `""` | サブ接続の親 connection。`subconnection` / `sudo` が設定する（手で指定するものではない）|
 | `-launcher` | `""` | サブ接続の tclsh の前に置くコマンドプレフィックス（例: `sudo -A`）|
 | `-env-lang` | `""` | リモートの `LANG` 環境変数 |

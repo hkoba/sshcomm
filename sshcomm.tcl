@@ -288,6 +288,10 @@ snit::type sshcomm::connection {
     #            (needs pkill -s).
     option -on-disconnect none
 
+    # Pipe mode: how long (ms) [destroy] waits for the remote side to finish
+    # by itself before it terminates the ssh client.
+    option -destroy-timeout 3000
+
     # Sub-connection (see [subconnection] / [sudo]): instead of running ssh,
     # ask the connection $options(-via) to launch `{*}$launcher $tclsh` on the
     # remote side and to relay its stdio and forwarded sockets.
@@ -411,6 +415,17 @@ snit::type sshcomm::connection {
 		set myWatchSock ""
 	    }
 
+	    if {$sshpids ne "" && $myCtrlMode ne "socket"} {
+		# Pipe mode. A blocking [close] waits for ssh to exit, and ssh
+		# stays for as long as something keeps the session or one of
+		# its forwarded channels open: a remote background child
+		# holding stdout/stderr, a local socket of [rchan socketpair]
+		# still open, ... That used to hang [destroy] forever. Give the
+		# remote a moment to finish by itself, then end ssh ourselves.
+		$self ssh-wait-eof $options(-destroy-timeout)
+		logged_safe_do 2 exec kill {*}$sshpids
+	    }
+
             set rc [catch {
                 close $mySSH
             } msg]
@@ -424,6 +439,29 @@ snit::type sshcomm::connection {
 	    logged_safe_do 2 close $mySSHError
 	    set mySSHError ""
 	}
+    }
+
+    # Wait, without entering the event loop, until the ssh pipe reaches EOF
+    # (the remote command is done and nothing holds its output any more), or
+    # until $timeout ms have passed. Returns 1 on EOF, 0 on timeout.
+    method ssh-wait-eof timeout {
+	set done 0
+	catch {
+	    fconfigure $mySSH -blocking 0
+	    set limit [expr {[clock milliseconds] + $timeout}]
+	    while 1 {
+		read $mySSH
+		if {[eof $mySSH]} {
+		    set done 1
+		    break
+		}
+		if {[clock milliseconds] >= $limit} break
+		after 20
+	    }
+	    fconfigure $mySSH -blocking 1
+	}
+	::sshcomm::dlog 2 ssh-wait-eof $options(-host) done $done
+	set done
     }
 
     proc logged_safe_do {level args} {

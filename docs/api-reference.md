@@ -56,6 +56,7 @@ From `sshcomm.tcl:172` onward. Extracted from the `option` declarations (with de
 | `-askpass-relay-dir` | `""` | Remote base directory for the helper script. Default: `$XDG_RUNTIME_DIR`, then `/run/user/$UID`; an error when neither exists. |
 | `-askpass-rport` | `""` | Remote port of the `-R` forward (probed together with `-rport` when empty). |
 | `-on-disconnect` | `none` | What happens on the remote when the connection goes away. `none`: nothing. `hup`: a watcher process sends SIGHUP to every process left in the ssh session, so that no `sshd-session` stays behind ([architecture.md](architecture.md) §13). Linux only. Inherited by sub-connections. |
+| `-destroy-timeout` | `3000` | Pipe mode: how long (ms) `destroy` waits for the remote side to finish by itself before it terminates the ssh client. `destroy` no longer hangs when ssh cannot exit by itself (a remote background child holding the session, a socket of `rchan socketpair` still open). An idle connection is not delayed. |
 | `-via` | `""` | Parent connection of a sub-connection. Set by `subconnection` / `sudo`; not meant to be given by hand. |
 | `-launcher` | `""` | Command prefix put before the tclsh of a sub-connection (e.g. `sudo -A`). |
 | `-env-lang` | `""` | The remote `LANG` environment variable. |

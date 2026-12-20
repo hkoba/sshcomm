@@ -661,6 +661,52 @@ foreach remote [split $opts(remote) ,] {
         } -result {hup {1 1 1 1} 2 4 {0 0 0 0}}
     }
 
+    # [destroy] in pipe mode must return even when ssh can not exit by
+    # itself. Both cases used to hang forever.
+    test $P-destroy-bg-child-$remote "pipe-mode destroy returns although a remote child holds the session" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -destroy-timeout 1000 \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set pids [list [comm::comm send $hcid {exec sleep 600 &}]]
+        set t0 [clock milliseconds]
+        $ssh destroy
+        set took [expr {[clock milliseconds] - $t0}]
+        # Without -on-disconnect hup the child itself is left alone.
+        list [expr {$took >= 900 && $took < 5000}] \
+            [comm::comm send $chkcid [list {*}$isAlive $pids]]
+    } -cleanup {
+        comm::comm send $chkcid [list catch [list exec kill {*}$pids]]
+    } -result {1 1}
+
+    test $P-destroy-open-rchan-$remote "pipe-mode destroy returns although a forwarded socket is still open" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        lassign [$ssh rchan socketpair] localSock remoteSock
+        set t0 [clock milliseconds]
+        $ssh destroy
+        set took [expr {[clock milliseconds] - $t0}]
+        expr {$took < 2000}
+    } -cleanup {
+        catch {close $localSock}
+    } -result 1
+
+    test $P-destroy-fast-$remote "pipe-mode destroy of an idle connection does not wait" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set pids [list [comm::comm send $hcid pid]]
+        set t0 [clock milliseconds]
+        $ssh destroy
+        set took [expr {[clock milliseconds] - $t0}]
+        after 300 {set ::hupPump 1}; vwait ::hupPump
+        list [expr {$took < 1000}] \
+            [comm::comm send $chkcid [list {*}$isAlive $pids]]
+    } -result {1 0}
+
     test $P-on-disconnect-sub-only-$remote "hup: destroying a sub-connection leaves its parent alone" -body {
         set ssh [::sshcomm::connection %AUTO% -host $remote \
                      -on-disconnect hup \
