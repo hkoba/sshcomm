@@ -55,6 +55,7 @@ comm::comm send -async $c2 {script...}
 | `-askpass-relay-command` | `""` | `{*}$cmd $connection $prompt` の形で呼ばれ、パスワードを返すコマンドプレフィックス。エラーまたは空文字列はキャンセル扱い。既定は `::sshcomm::askpass-relay-ask`（Tk がロード済みなら `::sshcomm::utils::askpass` のダイアログ。`utils.tcl` から autoload される。無ければ端末）|
 | `-askpass-relay-dir` | `""` | ヘルパースクリプトを置くリモートの親ディレクトリ。既定は `$XDG_RUNTIME_DIR`、次に `/run/user/$UID`。どちらも無ければエラー |
 | `-askpass-rport` | `""` | `-R` フォワードのリモート側ポート（空なら `-rport` と一緒に探索）|
+| `-on-disconnect` | `none` | 接続が切れたときのリモート側の動作。`none`: 何もしない。`hup`: 監視プロセスが ssh セッションに残った全プロセスへ SIGHUP を送り、`sshd-session` が残らないようにする（[architecture.md](architecture.ja.md) §13）。Linux 専用。サブ接続に引き継がれる |
 | `-via` | `""` | サブ接続の親 connection。`subconnection` / `sudo` が設定する（手で指定するものではない）|
 | `-launcher` | `""` | サブ接続の tclsh の前に置くコマンドプレフィックス（例: `sudo -A`）|
 | `-env-lang` | `""` | リモートの `LANG` 環境変数 |

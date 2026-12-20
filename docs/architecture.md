@@ -294,3 +294,37 @@ The remote tclsh of the parent plays the role of ssh for the second tclsh:
 All traffic of a sub-connection passes through the event loop of the parent's remote tclsh. A long
 blocking `exec` there stalls the sub-connection for its duration, so do the heavy work in the
 sub-connection itself. `sudo` needs a sudoers setup without `requiretty`.
+
+## 13. Hanging up the remote session (`-on-disconnect hup`)
+
+sshcomm runs ssh without a pty (`ssh -T`), so the remote tclsh's stdout and stderr are pipes to
+`sshd-session`, and nothing sends SIGHUP when the connection ends. Two things then keep an
+`sshd-session` process alive after the disconnect:
+
+- a process started on the remote that still holds the session's stdout or stderr
+  (e.g. `exec cmd &` from a comm script; stdin alone does not matter);
+- the remote tclsh itself, when it is blocked in `exec` and so never sees the EOF.
+
+With `-on-disconnect hup` a watcher process takes care of both:
+
+1. After `remote setup`, `disconnect-watch install` opens one more forwarded socket (`forward new watch`)
+   and keeps it open. Nothing is ever sent on it.
+2. On the remote, `accept__watch` starts the watcher (`remote::watch-spawn`): a small `sh` process with
+   that socket as its stdin and `/dev/null` as stdout/stderr. It does not depend on the remote tclsh.
+3. When the socket reaches EOF (destroy, local exit or kill, ssh or network death), the watcher waits one
+   second so that a live remote tclsh can exit and clean up by itself, removes the askpass helper
+   directory if any, and runs `pkill -HUP -s <session id>`: every process left in the ssh session gets
+   SIGHUP, as with a terminal hangup.
+
+Notes:
+
+- A background job that must survive the connection has to leave the session (`setsid cmd ... &`) and
+  should detach its stdio (`</dev/null >/dev/null 2>&1`).
+- A sub-connection with `hup` is launched through `setsid` and has a watcher of its own, so destroying
+  it alone does not touch its parent. When the parent goes away, the sockets it relays close and the
+  sub-connection's watcher fires too.
+- The remote tclsh keeps its end of the watch socket open: Tcl's `close` of a socket does a
+  `shutdown(SHUT_RD)`, which would give the watcher its EOF at once.
+- The watcher ignores SIGHUP itself, so that two watchers firing in one session cannot kill each other
+  before either is done.
+- Linux only (`pkill -s`, `setsid`, `ps -o sid=`).

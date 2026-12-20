@@ -276,6 +276,18 @@ snit::type sshcomm::connection {
     option -askpass-relay-dir ""
     option -askpass-rport ""; # Remote port of the -R forward (probed if empty)
 
+    # What to do on the remote when the connection goes away:
+    #   "none" : nothing (as before). A process left on the remote that still
+    #            holds the ssh session's stdout or stderr -- a background
+    #            child, or the remote tclsh itself when blocked in [exec] --
+    #            keeps its sshd-session process alive.
+    #   "hup"  : a small watcher process on the remote holds a forwarded
+    #            socket; when that socket closes (destroy, local exit or kill,
+    #            ssh or network death) it sends SIGHUP to every process left
+    #            in the ssh session, like a terminal hangup. Linux only
+    #            (needs pkill -s).
+    option -on-disconnect none
+
     # Sub-connection (see [subconnection] / [sudo]): instead of running ssh,
     # ask the connection $options(-via) to launch `{*}$launcher $tclsh` on the
     # remote side and to relay its stdio and forwarded sockets.
@@ -326,6 +338,7 @@ snit::type sshcomm::connection {
     variable myAskpassBusy 0;	# 1 while -askpass-relay-command is running
     variable myAskpassQueue {};	# pending {sock prompt} requests
     variable myChildren {};	# sub-connections created by [subconnection]
+    variable myWatchSock "";	# forwarded socket held open for -on-disconnect hup
     variable myViaReady ""
     constructor args {
 	$self configurelist $args
@@ -390,10 +403,22 @@ snit::type sshcomm::connection {
 		logged_safe_do 2 flush $myCtrlChan
 	    }
 
+	    if {$myWatchSock ne ""} {
+		# "exit" is on its way; now let the watcher hang up whatever
+		# else is left in the remote session, so that neither the
+		# sshd-session nor the [close] below waits for it.
+		logged_safe_do 2 close $myWatchSock
+		set myWatchSock ""
+	    }
+
             set rc [catch {
                 close $mySSH
             } msg]
             ::sshcomm::dlog 2 closed $mySSH rc $rc msg $msg
+	}
+	if {$myWatchSock ne ""} {
+	    logged_safe_do 2 close $myWatchSock
+	    set myWatchSock ""
 	}
 	if {$mySSHError ne ""} {
 	    logged_safe_do 2 close $mySSHError
@@ -435,6 +460,9 @@ snit::type sshcomm::connection {
 		       not to a sub-connection (-via)"
 	    }
 	}
+	if {$options(-on-disconnect) ni {none hup}} {
+	    error "Invalid -on-disconnect $options(-on-disconnect) (none | hup)"
+	}
 	if {$options(-via) ne "" && $options(-sudo)} {
 	    error "-sudo can not be combined with -via (use -launcher)"
 	}
@@ -444,7 +472,25 @@ snit::type sshcomm::connection {
 	if {$options(-askpass-relay)} {
 	    $self askpass-relay install
 	}
+	if {$options(-on-disconnect) eq "hup"} {
+	    # After the askpass helper, so that the watcher knows its directory.
+	    $self disconnect-watch install
+	}
 	set mySSH
+    }
+
+    # -on-disconnect hup: open the socket whose closing tells the remote
+    # watcher that we are gone. Nothing is ever sent on it.
+    method {disconnect-watch install} {} {
+	set sock [$self forward new watch]
+	set line [gets $sock]
+	if {[lindex $line 0] ne "watch" || [lindex $line 1] ne "ready"} {
+	    catch {close $sock}
+	    error "-on-disconnect hup: can not start the watcher on\
+		   $options(-host): [lrange $line 2 end]"
+	}
+	::sshcomm::dlog 2 disconnect-watch ok $options(-host) $line
+	set myWatchSock $sock
     }
 
     option -wait-after-probe 150
@@ -866,6 +912,7 @@ snit::type sshcomm::connection {
 	set child [::sshcomm::connection %AUTO% -host $options(-host) \
 		       -tclsh $options(-tclsh) \
 		       -remote-config $options(-remote-config) \
+		       -on-disconnect $options(-on-disconnect) \
 		       {*}$args -via $self]
 	lappend myChildren $child
 	set child
@@ -899,6 +946,13 @@ snit::type sshcomm::connection {
 	set via $options(-via)
 	lassign [$via rchan socketpair] localSock remoteSock
 	set cmd [list {*}$options(-launcher) $options(-tclsh)]
+	if {$options(-on-disconnect) eq "hup"} {
+	    # Our watcher hangs up a whole session: give this tclsh one of
+	    # its own, or destroying the sub-connection alone would take the
+	    # parent's remote tclsh along. (When the parent goes away, the
+	    # sockets relayed by it close, and our watcher fires as well.)
+	    set cmd [linsert $cmd 0 setsid]
+	}
 	::sshcomm::dlog 2 via open $cmd
 	$via remote eval [list ::sshcomm::remote::spawn-relay $remoteSock $cmd]
 
@@ -1401,6 +1455,9 @@ namespace eval ::sshcomm::remote {
     # Directory of the installed askpass helper (removed at exit), if any.
     variable askpassDir ""
 
+    # Sockets handed to the disconnect watchers ([accept__watch]).
+    variable watchSocks {}
+
     # Half-closed state of the [splice]d channel pairs.
     variable spliceState; array set spliceState {}
 }
@@ -1715,6 +1772,58 @@ proc ::sshcomm::remote::splice-done {a b from to args} {
     foreach ch [list $a $b] {
 	catch {close $ch}
     }
+}
+
+#========================================
+# -on-disconnect hup (remote side).
+
+# The socket of a "watch" forward is handed to a watcher process as its
+# stdin. Nothing is ever sent on it: its EOF means that the local side, the
+# ssh client or the network is gone. The watcher does not depend on this
+# tclsh, which may be blocked in [exec] at that moment.
+proc ::sshcomm::remote::accept__watch {sock addr port} {
+    variable watchSocks
+    if {[catch {watch-spawn $sock} result]} {
+	puts $sock [list watch error $result]
+	flush $sock
+	close $sock
+	return
+    }
+    puts $sock [list watch ready $result]
+    flush $sock
+    # Keep our end open, untouched. Tcl's [close] of a socket does a
+    # shutdown(SHUT_RD), which acts on the socket the watcher shares with us:
+    # closing here would give the watcher its EOF at once. (So it also fires
+    # when this tclsh exits, which is just as well.)
+    lappend watchSocks $sock
+}
+
+# Start the watcher: wait for EOF on $sock, give this tclsh a moment to exit
+# by itself (it also sees the disconnect, and cleans up), remove the askpass
+# helper directory in case it could not, then send SIGHUP to every process
+# of our session -- what a terminal hangup would do, had ssh allocated a pty.
+# Its own stdout and stderr go to /dev/null, so that it never holds the ssh
+# session open itself. It ignores SIGHUP (and so does the pkill it becomes):
+# should two watchers ever fire in one session, they must not kill each
+# other before either is done. Returns {watcher-pid session-id}.
+proc ::sshcomm::remote::watch-spawn sock {
+    variable askpassDir
+    if {[auto_execok pkill] eq ""} {
+	error "pkill not found on [info hostname]"
+    }
+    set sid [string trim [exec ps -o sid= -p [pid]]]
+    if {![string is integer -strict $sid] || $sid <= 1} {
+	error "can not determine the session id: $sid"
+    }
+    set pid [exec sh -c {
+	trap '' HUP
+	cat >/dev/null
+	sleep 1
+	[ -n "$2" ] && rm -rf -- "$2"
+	exec pkill -HUP -s "$1"
+    } sshcomm-watch $sid $askpassDir <@ $sock >/dev/null 2>/dev/null &]
+    dputs "disconnect watcher: pid $pid, session $sid"
+    list $pid $sid
 }
 
 proc ::sshcomm::remote::cookie-add {cookie {spec "comm"}} {
