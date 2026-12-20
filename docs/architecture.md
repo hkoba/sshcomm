@@ -328,3 +328,38 @@ Notes:
 - The watcher ignores SIGHUP itself, so that two watchers firing in one session cannot kill each other
   before either is done.
 - Linux only (`pkill -s`, `setsid`, `ps -o sid=`).
+
+### 13.1 What it does not cover: connections through a Google Cloud IAP tunnel
+
+`-on-disconnect hup` deals with processes left in the remote session. An `sshd-session` can also stay
+because, from sshd's point of view, the client never disconnected. This happens with any ssh (not only
+sshcomm) to a host reached with
+
+```
+ProxyCommand gcloud compute start-iap-tunnel <instance> %p --listen-on-stdin ...
+```
+
+On exit, ssh sends SIGHUP to its ProxyCommand. `gcloud compute start-iap-tunnel` then stops without
+sending the WebSocket CLOSE frame (seen in Google Cloud SDK 596.0.1), and the connection from IAP to the
+VM stays established. Such an `sshd-session` holds no pipes; only its TCP connection is left.
+
+Let the tunnel ignore SIGHUP. It then ends on the EOF of its stdin, when ssh closes the pipe, and sends
+CLOSE first:
+
+```
+ProxyCommand env --ignore-signal=HUP gcloud compute start-iap-tunnel <instance> %p --listen-on-stdin ...
+```
+
+- Do not use `nohup` for this: when ssh's stderr is a terminal, `nohup` redirects the ProxyCommand's
+  stderr to its stdout, which is the ssh transport itself.
+- For an `env` without `--ignore-signal`: `ProxyCommand sh -c 'trap "" HUP; exec gcloud ...'`.
+- To patch `~/.ssh/config` (keeps the original as `config.bak`, safe to run twice):
+
+  ```sh
+  perl -i.bak -pe 's{^(\s*ProxyCommand(?:\s*=\s*|\s+))(?!.*--ignore-signal)(?=.*\bgcloud\S*\s+compute\s+start-iap-tunnel\b)}{$1env --ignore-signal=HUP }i' ~/.ssh/config
+  ```
+
+- On the server side, `ClientAliveInterval 60` with `ClientAliveCountMax 3` in `sshd_config` drops a
+  client that no longer answers within a few minutes, whatever the client's configuration.
+- The experimental `gcloud sshcmd` (`gcloud compute ssh`) builds its ProxyCommand internally, so nothing
+  can be put in front of it there.

@@ -318,3 +318,36 @@ sshcomm は pty なし（`ssh -T`）で ssh を実行する。そのためリモ
 - 監視プロセス自身は SIGHUP を無視する。同じセッションで 2 つの監視プロセスが同時に動いても、
   互いを先に止めてしまわないため。
 - Linux 専用（`pkill -s`、`setsid`、`ps -o sid=`）。
+
+### 13.1 対象外: Google Cloud の IAP トンネル経由の接続
+
+`-on-disconnect hup` が扱うのは、リモートのセッションに残ったプロセスである。これとは別に、sshd から見て
+クライアントが切断していないために `sshd-session` が残ることがある。次の設定で到達するホストでは、
+sshcomm に限らずどの ssh でも起きる:
+
+```
+ProxyCommand gcloud compute start-iap-tunnel <instance> %p --listen-on-stdin ...
+```
+
+ssh は終了時に ProxyCommand へ SIGHUP を送る。`gcloud compute start-iap-tunnel` はそこで WebSocket の
+CLOSE フレームを送らずに止まり（Google Cloud SDK 596.0.1 で確認）、IAP から VM への接続が張られたまま残る。
+このときの `sshd-session` はパイプを持たず、TCP 接続だけが残っている。
+
+トンネルに SIGHUP を無視させる。ssh がパイプを閉じたときの stdin の EOF で、CLOSE を送ってから終了する:
+
+```
+ProxyCommand env --ignore-signal=HUP gcloud compute start-iap-tunnel <instance> %p --listen-on-stdin ...
+```
+
+- `nohup` は使わないこと。ssh の stderr が端末のとき、`nohup` は ProxyCommand の stderr を stdout へ
+  付け替える。その stdout は ssh の通信路そのものである。
+- `--ignore-signal` の無い `env` の場合: `ProxyCommand sh -c 'trap "" HUP; exec gcloud ...'`
+- `~/.ssh/config` を書き換えるワンライナー（元のファイルは `config.bak` に残る。再実行しても安全）:
+
+  ```sh
+  perl -i.bak -pe 's{^(\s*ProxyCommand(?:\s*=\s*|\s+))(?!.*--ignore-signal)(?=.*\bgcloud\S*\s+compute\s+start-iap-tunnel\b)}{$1env --ignore-signal=HUP }i' ~/.ssh/config
+  ```
+
+- サーバ側では、`sshd_config` の `ClientAliveInterval 60` と `ClientAliveCountMax 3` で、応答しなくなった
+  クライアントを数分で切断できる。クライアントの設定に依存しない。
+- 実験的な `gcloud sshcmd`（`gcloud compute ssh`）は ProxyCommand を内部で組み立てるので、この方法は使えない。
