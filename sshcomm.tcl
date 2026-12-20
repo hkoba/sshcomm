@@ -713,18 +713,13 @@ snit::type sshcomm::connection {
 	}
 	$self remote redefine
 	set rport $options(-rport)
-	set rconfig $options(-remote-config)
-	if {$options(-via) ne ""} {
+	if {$options(-via) ne "" && $rport eq ""} {
 	    # A sub-connection is reached only through its parent's remote
-	    # tclsh, on the remote loopback: let the server pick a free port
-	    # itself (no probe, no race) and listen on loopback only.
-	    if {$rport eq ""} {
-		set rport 0
-	    }
-	    lappend rconfig -listen-addr 127.0.0.1
+	    # tclsh: let the server pick a free port itself (no probe, no race).
+	    set rport 0
 	}
         $self remote puts [list ::sshcomm::remote::setup $rport \
-                               {*}$rconfig {*}$args]
+                               {*}[$self remote-config {*}$args]]
         set line [$self remote lread]
         ::sshcomm::dlog 3 remote::setup result $line
 	# XXX: Should record remote pid
@@ -745,6 +740,28 @@ snit::type sshcomm::connection {
 	update idletask
         ::sshcomm::dlog 3 remote::setup success
 	set mySSH
+    }
+
+    # The configuration handed to ::sshcomm::remote::setup.
+    # The remote server is only ever reached at $options(-localhost) (the
+    # destination of the ssh -L forward, or of the parent's splice for a
+    # sub-connection), so by default it listens on that address only, not on
+    # every interface. An explicit -listen-addr in -remote-config wins;
+    # "-listen-addr *" restores the old listen-on-all-interfaces behavior.
+    method remote-config args {
+	set rconfig [list {*}$options(-remote-config) {*}$args]
+	if {![dict exists $rconfig -listen-addr]} {
+	    lappend rconfig -listen-addr $options(-localhost)
+	}
+	set rconfig
+    }
+
+    # host:port for ssh -L / -R; an IPv6 literal needs brackets there.
+    proc host-port {host port} {
+	if {[string match *:* $host]} {
+	    set host "\[$host\]"
+	}
+	return $host:$port
     }
 
     # Move the control channel from the SSH pipe onto a dedicated, cookie-
@@ -836,7 +853,7 @@ snit::type sshcomm::connection {
 	lassign [$options(-via) rchan socketpair] localSock remoteSock
 	$options(-via) remote eval \
 	    [list ::sshcomm::remote::splice-connect $remoteSock \
-		 127.0.0.1 $options(-rport)]
+		 $options(-localhost) $options(-rport)]
 	set localSock
     }
 
@@ -1080,10 +1097,12 @@ snit::type sshcomm::connection {
     #========================================
 
     method forwarder {} {
-	set fw [list -L $options(-lport):$options(-localhost):$options(-rport)]
+	set fw [list -L $options(-lport):[host-port $options(-localhost) \
+					      $options(-rport)]]
 	if {$options(-askpass-relay)} {
 	    lappend fw -R \
-		$options(-askpass-rport):$options(-localhost):$myAskpassLPort
+		$options(-askpass-rport):[host-port $options(-localhost) \
+					      $myAskpassLPort]
 	    set platform $options(-sshcmd-platform)
 	    if {$platform eq ""} {
 		set platform $::tcl_platform(platform)
@@ -1101,21 +1120,28 @@ snit::type sshcomm::connection {
 	lindex [$self probe-remote-ports $host 1] 0
     }
 
-    # Find $count distinct free ports on the remote, in one ssh run.
+    # Find $count distinct free ports on the remote, in one ssh run. They
+    # are probed on the address the remote server will listen on.
     method probe-remote-ports {host {count 1}} {
 	sshcomm::varbackup old options(-forwardx11) no
+	set sockOpts {}
+	set addr [dict get [$self remote-config] -listen-addr]
+	if {$addr ni {"" *}} {
+	    lappend sockOpts -myaddr $addr
+	}
 	set cmd [$self sshcmd {*}$host]
         lappend cmd $options(-tclsh) << [format {
+	    set sockOpts %s
 	    set socks {}
 	    set ports {}
 	    for {set i 0} {$i < %d} {incr i} {
-		set s [socket -server {apply {args {}}} 0]
+		set s [socket -server {apply {args {}}} {*}$sockOpts 0]
 		lappend socks $s
 		lappend ports [lindex [fconfigure $s -sockname] end]
 	    }
 	    foreach s $socks {close $s}
 	    puts $ports
-	} $count]
+	} [list $sockOpts] $count]
 	::sshcomm::dlog 2 probe-remote-ports $cmd
 	update
 	set ports [lindex [split [exec -ignorestderr {*}$cmd] \n] end]
@@ -1355,7 +1381,13 @@ namespace eval ::sshcomm::remote {
     variable authCookie; array set authCookie {}
     variable myServerSock ""
 
+    # Rejected peers, for diagnostics: "addr" or "addr,port" -> count.
+    # Bounded by [note-attacker].
     variable attackers; array set attackers {}
+
+    # Non-loopback addresses the server socket is bound to (see [setup]);
+    # peers from these are accepted in addition to loopback.
+    variable allowedPeers {}
 
     ::variable myCommandLine {}
 
@@ -1388,12 +1420,21 @@ proc ::sshcomm::remote::setup {port args} {
 #	exit
 #    }}]
 
+    # -listen-addr: the address to listen on. "*" (or nothing at all, as old
+    # callers do) means every interface. The local side passes its -localhost
+    # by default, see [sshcomm::connection remote-config].
     set sockOpts {}
-    if {[set addr [cget -listen-addr ""]] ne ""} {
+    if {[set addr [cget -listen-addr ""]] ni {"" *}} {
 	lappend sockOpts -myaddr $addr
     }
     variable myServerSock [x socket -server [namespace current]::accept \
 			       {*}$sockOpts $port]
+    variable allowedPeers {}
+    foreach {a h p} [fconfigure $myServerSock -sockname] {
+	if {$a ni {0.0.0.0 ::}} {
+	    lappend allowedPeers $a
+	}
+    }
     if {$port == 0} {
 	# The caller let us pick: report the port we really got.
 	set port [lindex [fconfigure $myServerSock -sockname] end]
@@ -1409,9 +1450,10 @@ proc ::sshcomm::remote::setup {port args} {
 
 proc ::sshcomm::remote::accept {sock addr port} {
     dputs "connected from $addr:$port"
-    variable attackers
-    if {! ($addr in {0.0.0.0 127.0.0.1})} {
-	incr attackers($addr)
+    # Defense in depth: even when listening on every interface, only peers
+    # on this host are served.
+    if {![peer-allowed $addr]} {
+	note-attacker $addr
 	close $sock
 	dputs " -> closed"
 	return
@@ -1422,11 +1464,29 @@ proc ::sshcomm::remote::accept {sock addr port} {
     read-cookie $sock [list [namespace current]::accept-cookie $sock $addr $port]
 }
 
-proc ::sshcomm::remote::accept-cookie {sock addr port status cookie} {
+# Is a connection from $addr acceptable? Loopback always is; so is an
+# address the server was explicitly bound to (a connection from this host to
+# its own address carries that address as its source).
+proc ::sshcomm::remote::peer-allowed addr {
+    variable allowedPeers
+    expr {[string match 127.* $addr] || $addr eq "::1"
+	  || [string match ::ffff:127.* $addr] || $addr in $allowedPeers}
+}
+
+# Count a rejected peer. The table is dropped when it grows past $max keys,
+# so that a port scanner can not make the remote tclsh grow without bound.
+proc ::sshcomm::remote::note-attacker {key {max 1000}} {
     variable attackers
+    if {![info exists attackers($key)] && [array size attackers] >= $max} {
+	array unset attackers
+    }
+    incr attackers($key)
+}
+
+proc ::sshcomm::remote::accept-cookie {sock addr port status cookie} {
     set rc [catch {
 	if {$status ne "ok"} {
-	    incr attackers($addr,$port)
+	    note-attacker $addr,$port
 	    close $sock
 	    dputs " -> cookie read $status, closed"
 	    return
@@ -1434,7 +1494,7 @@ proc ::sshcomm::remote::accept-cookie {sock addr port status cookie} {
 	dputs " -> got cookie: $cookie"
 
 	if {![cookie-del $cookie kind]} {
-	    incr attackers($addr,$port)
+	    note-attacker $addr,$port
 	    close $sock
 	    dputs " -> no such cookie, closed"
 	    return

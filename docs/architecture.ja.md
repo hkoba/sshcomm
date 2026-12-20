@@ -122,7 +122,11 @@
   30秒ごとの `keepalive`、stdin の `control` fileevent を登録、`"OK port $port"` を出力、
   最後に `vwait forever` で **stdin から直接 read してしまわないよう** イベントループに入る。
 - **`accept sock addr port`**（`sshcomm.tcl:773`）:
-  接続元アドレスを検査し、`0.0.0.0`/`127.0.0.1` 以外は `attackers` に計上して即 close。
+  接続元アドレスを `peer-allowed` で検査し、ループバック（`127.*`・`::1`）と、明示的に bind したアドレス以外は
+  `attackers` に計上して即 close（`note-attacker`。表は 1000 キーを超えると破棄され、際限なく増えない）。
+  待ち受けアドレスは `-listen-addr` で決まる。ローカル側が既定で `-localhost`（`127.0.0.1`）を渡すので、
+  全インターフェイスではなくループバックだけで待ち受ける。`-listen-addr *` で従来どおり全インターフェイスになるが、
+  その場合も接続元の検査は残る。
   1行目を Cookie として受信し、`cookie-del`（`sshcomm.tcl:834`）で検証・消費。
   Cookie の `kind` に応じて `accept__$kind` ハンドラへディスパッチ。
   - `accept__comm`（`sshcomm.tcl:819`）: `::comm::comm new $sock` ＋ `::comm::commIncoming` で

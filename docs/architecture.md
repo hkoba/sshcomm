@@ -125,8 +125,12 @@ The server part that runs inside the shipped-to remote `tclsh`.
   30-second `keepalive` and a `control` fileevent on stdin, prints `"OK port $port"`, and finally enters
   the event loop with `vwait forever` so that it **does not read directly from stdin**.
 - **`accept sock addr port`** (`sshcomm.tcl:773`):
-  Inspects the source address; anything other than `0.0.0.0` / `127.0.0.1` is counted in `attackers` and
-  closed immediately. Receives the first line as the cookie and validates/consumes it with `cookie-del`
+  Inspects the source address with `peer-allowed`; anything other than loopback (`127.*`, `::1`) or an
+  address the server was explicitly bound to is counted in `attackers` and closed immediately
+  (`note-attacker`; the table is dropped past 1000 keys, so it cannot grow without bound).
+  The listen address comes from `-listen-addr`. The local side passes its `-localhost` (`127.0.0.1`) by
+  default, so the server listens on loopback only, not on every interface. `-listen-addr *` restores the
+  old listen-everywhere behavior; the source-address check still applies then. Receives the first line as the cookie and validates/consumes it with `cookie-del`
   (`sshcomm.tcl:834`). Dispatches to the `accept__$kind` handler according to the cookie's `kind`.
   - `accept__comm` (`sshcomm.tcl:819`): connects the existing socket to `comm`'s machinery via
     `::comm::comm new $sock` plus `::comm::commIncoming`.

@@ -232,6 +232,52 @@ test $P-ssh-windows-sshcmd-3 {
 } -result [list plink -L 3333:foobar:4444 localhost]
 
 #========================================
+# Listen address of the remote server (connection-free parts).
+
+test $P-listen-addr-default "remote-config: -listen-addr defaults to -localhost" -body {
+    set ssh [{*}$builder -remote-config {-verbose no}]
+    set sub [{*}$builder -via $ssh]
+    set ssh6 [{*}$builder -localhost ::1]
+    list [$ssh remote-config] [$sub remote-config -foo bar] [$ssh6 remote-config]
+} -result [list {-verbose no -listen-addr 127.0.0.1} \
+               {-foo bar -listen-addr 127.0.0.1} {-listen-addr ::1}]
+
+test $P-listen-addr-explicit "remote-config: an explicit -listen-addr wins" -body {
+    set ssh [{*}$builder -remote-config {-listen-addr *}]
+    set ssh2 [{*}$builder]
+    list [$ssh remote-config] [$ssh2 remote-config -listen-addr 10.0.0.1]
+} -result {{-listen-addr *} {-listen-addr 10.0.0.1}}
+
+test $P-listen-addr-ipv6-forwarder "forwarder brackets an IPv6 -localhost" -body {
+    set ssh [{*}$builder -lport 3333 -rport 4444 -localhost ::1]
+    $ssh forwarder
+} -result {-L {3333:[::1]:4444}}
+
+test $P-peer-allowed "peer-allowed: loopback, plus explicitly bound addresses" -body {
+    set res {}
+    set ::sshcomm::remote::allowedPeers {}
+    foreach addr {127.0.0.1 127.0.1.1 ::1 ::ffff:127.0.0.1 0.0.0.0 192.0.2.7 2001:db8::1} {
+        lappend res [::sshcomm::remote::peer-allowed $addr]
+    }
+    set ::sshcomm::remote::allowedPeers {192.0.2.7}
+    lappend res [::sshcomm::remote::peer-allowed 192.0.2.7] \
+        [::sshcomm::remote::peer-allowed 192.0.2.8]
+} -cleanup {
+    set ::sshcomm::remote::allowedPeers {}
+} -result {1 1 1 1 0 0 0 1 0}
+
+test $P-note-attacker "note-attacker: the table is bounded" -body {
+    array unset ::sshcomm::remote::attackers
+    foreach key {a b a c} {::sshcomm::remote::note-attacker $key 3}
+    set res [list [lsort [array get ::sshcomm::remote::attackers]]]
+    ::sshcomm::remote::note-attacker a 3; # known key: no reset
+    ::sshcomm::remote::note-attacker d 3; # 4th key: table dropped first
+    lappend res [array get ::sshcomm::remote::attackers]
+} -cleanup {
+    array unset ::sshcomm::remote::attackers
+} -result {{1 1 2 a b c} {d 1}}
+
+#========================================
 # askpass relay (-askpass-relay), connection-free parts.
 
 test $P-askpass-validate-sudo "-askpass-relay excludes the legacy -sudo options" -body {
@@ -512,6 +558,43 @@ foreach remote [split $opts(remote) ,] {
 
         $ssh destroy
     }
+}
+
+#========================================
+# Listen address of the remote server.
+
+foreach remote [split $opts(remote) ,] {
+    # The addresses the remote server socket is bound to.
+    set boundAddrs {apply {{} {
+        set res {}
+        foreach {addr host port} [fconfigure $::sshcomm::remote::myServerSock -sockname] {
+            lappend res $addr
+        }
+        lsort -unique $res
+    }}}
+
+    test $P-listen-addr-loopback-$remote "remote server listens on loopback only by default" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set lcid [$ssh comm new]
+        set sub [$ssh subconnection]
+        set subcid [$sub comm new]
+        set res [list [comm::comm send $lcid $boundAddrs] \
+                     [comm::comm send $subcid $boundAddrs]]
+        $ssh destroy
+        set res
+    } -result {127.0.0.1 127.0.0.1}
+
+    test $P-listen-addr-all-$remote "-listen-addr * listens on every interface, as before" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config [list {*}$rconfig -listen-addr *]]
+        set lcid [$ssh comm new]
+        set res [comm::comm send $lcid $boundAddrs]
+        $ssh destroy
+        expr {"0.0.0.0" in $res}
+    } -result 1
 }
 
 #========================================
