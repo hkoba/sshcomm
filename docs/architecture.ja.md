@@ -285,3 +285,69 @@ comm::comm send $cid {exec systemctl restart foo}
 
 サブ接続の通信はすべて親のリモート tclsh のイベントループを通る。そこで長い blocking `exec` をすると、その間
 サブ接続も止まるので、重い処理はサブ接続側で行うこと。`sudo` は sudoers に `requiretty` が無い設定で使う。
+
+## 13. リモートセッションの後始末（`-on-disconnect hup`）
+
+sshcomm は pty なし（`ssh -T`）で ssh を実行する。そのためリモート tclsh の stdout / stderr は
+`sshd-session` へのパイプで、切断時に SIGHUP を送るものもいない。この結果、次の 2 つが切断後も
+`sshd-session` プロセスを残す:
+
+- リモートで起動され、セッションの stdout か stderr を握ったままのプロセス
+  （comm スクリプトからの `exec cmd &` など。stdin だけなら影響しない）。
+- `exec` でブロック中のため EOF に気付けないリモート tclsh 自身。
+
+`-on-disconnect hup` では、監視プロセスがこの両方を片付ける:
+
+1. `remote setup` の後、`disconnect-watch install` が forward ソケットをもう 1 本開き（`forward new watch`）、
+   開いたままにする。このソケットには何も送らない。
+2. リモートでは `accept__watch` が監視プロセスを起動する（`remote::watch-spawn`）。そのソケットを stdin、
+   `/dev/null` を stdout / stderr にした小さな `sh` プロセスで、リモート tclsh には依存しない。
+3. ソケットが EOF になると（destroy、ローカルの終了や kill、ssh やネットワークの断）、監視プロセスは 1 秒待って
+   生きているリモート tclsh が自分で終了・後始末できるようにし、askpass ヘルパーのディレクトリがあれば消し、
+   `pkill -HUP -s <セッション ID>` を実行する。ssh セッションに残った全プロセスが、端末のハングアップと同様に
+   SIGHUP を受ける。
+
+補足:
+
+- 接続が切れても残したいバックグラウンドジョブは、セッションから出し（`setsid cmd ... &`）、
+  stdio も切り離す（`</dev/null >/dev/null 2>&1`）こと。
+- `hup` のサブ接続は `setsid` 経由で起動され、自前の監視プロセスを持つ。サブ接続だけを destroy しても
+  親には影響しない。親が消えると、親が中継していたソケットが閉じるので、サブ接続の監視プロセスも動く。
+- リモート tclsh は監視用ソケットの自分側を開いたままにする。Tcl のソケットの `close` は
+  `shutdown(SHUT_RD)` を行うので、閉じると監視プロセスが即座に EOF を受け取ってしまう。
+- 監視プロセス自身は SIGHUP を無視する。同じセッションで 2 つの監視プロセスが同時に動いても、
+  互いを先に止めてしまわないため。
+- Linux 専用（`pkill -s`、`setsid`、`ps -o sid=`）。
+
+### 13.1 対象外: Google Cloud の IAP トンネル経由の接続
+
+`-on-disconnect hup` が扱うのは、リモートのセッションに残ったプロセスである。これとは別に、sshd から見て
+クライアントが切断していないために `sshd-session` が残ることがある。次の設定で到達するホストでは、
+sshcomm に限らずどの ssh でも起きる:
+
+```
+ProxyCommand gcloud compute start-iap-tunnel <instance> %p --listen-on-stdin ...
+```
+
+ssh は終了時に ProxyCommand へ SIGHUP を送る。`gcloud compute start-iap-tunnel` はそこで WebSocket の
+CLOSE フレームを送らずに止まり（Google Cloud SDK 596.0.1 で確認）、IAP から VM への接続が張られたまま残る。
+このときの `sshd-session` はパイプを持たず、TCP 接続だけが残っている。
+
+トンネルに SIGHUP を無視させる。ssh がパイプを閉じたときの stdin の EOF で、CLOSE を送ってから終了する:
+
+```
+ProxyCommand env --ignore-signal=HUP gcloud compute start-iap-tunnel <instance> %p --listen-on-stdin ...
+```
+
+- `nohup` は使わないこと。ssh の stderr が端末のとき、`nohup` は ProxyCommand の stderr を stdout へ
+  付け替える。その stdout は ssh の通信路そのものである。
+- `--ignore-signal` の無い `env` の場合: `ProxyCommand sh -c 'trap "" HUP; exec gcloud ...'`
+- `~/.ssh/config` を書き換えるワンライナー（元のファイルは `config.bak` に残る。再実行しても安全）:
+
+  ```sh
+  perl -i.bak -pe 's{^(\s*ProxyCommand(?:\s*=\s*|\s+))(?!.*--ignore-signal)(?=.*\bgcloud\S*\s+compute\s+start-iap-tunnel\b)}{$1env --ignore-signal=HUP }i' ~/.ssh/config
+  ```
+
+- サーバ側では、`sshd_config` の `ClientAliveInterval 60` と `ClientAliveCountMax 3` で、応答しなくなった
+  クライアントを数分で切断できる。クライアントの設定に依存しない。
+- 実験的な `gcloud sshcmd`（`gcloud compute ssh`）は ProxyCommand を内部で組み立てるので、この方法は使えない。

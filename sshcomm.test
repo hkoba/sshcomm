@@ -231,6 +231,11 @@ test $P-ssh-windows-sshcmd-3 {
     $ssh windows sshcmd {*}[$ssh forwarder] localhost
 } -result [list plink -L 3333:foobar:4444 localhost]
 
+test $P-on-disconnect-validate "invalid -on-disconnect errors before connecting" -body {
+    catch {sshcomm::connection %AUTO% -host x -on-disconnect bogus} e
+    set e
+} -match glob -result "*Invalid -on-disconnect bogus*"
+
 #========================================
 # Listen address of the remote server (connection-free parts).
 
@@ -595,6 +600,159 @@ foreach remote [split $opts(remote) ,] {
         $ssh destroy
         expr {"0.0.0.0" in $res}
     } -result 1
+}
+
+#========================================
+# -on-disconnect hup: nothing may be left in the remote ssh session.
+
+foreach remote [split $opts(remote) ,] {
+    # A second connection to look at (and clean up) the remote processes.
+    set chk [::sshcomm::connection %AUTO% -host $remote \
+                 -strict-host-key-checking no -forwardx11 no]
+    set chkcid [$chk comm new]
+    set isAlive {apply {pids {
+        set res {}
+        foreach pid $pids {lappend res [expr {![catch {exec kill -0 $pid}]}]}
+        set res
+    }}}
+    # Give the watcher its grace second, plus some slack.
+    proc after-hangup {} {after 2500 {set ::hupPump 1}; vwait ::hupPump}
+
+    test $P-on-disconnect-none-$remote "without the option a background child survives the disconnect" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set bg [comm::comm send $hcid {exec sleep 600 </dev/null >/dev/null 2>/dev/null &}]
+        $ssh destroy
+        after-hangup
+        comm::comm send $chkcid [list {*}$isAlive [list $bg]]
+    } -cleanup {
+        comm::comm send $chkcid [list catch [list exec kill $bg]]
+    } -result 1
+
+    foreach ctrlmode {pipe socket} {
+        test $P-on-disconnect-bg-$ctrlmode-$remote "hup: background children are hung up on destroy ($ctrlmode)" -body {
+            set ssh [::sshcomm::connection %AUTO% -host $remote \
+                         -on-disconnect hup -control-channel $ctrlmode \
+                         -strict-host-key-checking no -forwardx11 no \
+                         -remote-config $rconfig]
+            set hcid [$ssh comm new]
+            set sub [$ssh subconnection]
+            set subcid [$sub comm new]
+            # These inherit the session's stdout/stderr: exactly what keeps
+            # an sshd-session alive after the disconnect.
+            set pids [list [comm::comm send $hcid pid] \
+                          [comm::comm send $hcid {exec sleep 600 &}] \
+                          [comm::comm send $subcid pid] \
+                          [comm::comm send $subcid {exec sleep 600 &}]]
+            # The watcher must stay quiet as long as we are connected
+            # (longer than its grace second).
+            after-hangup
+            set res [list [$sub cget -on-disconnect] \
+                         [comm::comm send $chkcid [list {*}$isAlive $pids]] \
+                         [comm::comm send $hcid expr 1+1] \
+                         [comm::comm send $subcid expr 2+2]]
+            $ssh destroy
+            after-hangup
+            lappend res [comm::comm send $chkcid [list {*}$isAlive $pids]]
+        } -cleanup {
+            comm::comm send $chkcid [list catch [list exec kill {*}$pids]]
+        } -result {hup {1 1 1 1} 2 4 {0 0 0 0}}
+    }
+
+    # [destroy] in pipe mode must return even when ssh can not exit by
+    # itself. Both cases used to hang forever.
+    test $P-destroy-bg-child-$remote "pipe-mode destroy returns although a remote child holds the session" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -destroy-timeout 1000 \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set pids [list [comm::comm send $hcid {exec sleep 600 &}]]
+        set t0 [clock milliseconds]
+        $ssh destroy
+        set took [expr {[clock milliseconds] - $t0}]
+        # Without -on-disconnect hup the child itself is left alone.
+        list [expr {$took >= 900 && $took < 5000}] \
+            [comm::comm send $chkcid [list {*}$isAlive $pids]]
+    } -cleanup {
+        comm::comm send $chkcid [list catch [list exec kill {*}$pids]]
+    } -result {1 1}
+
+    test $P-destroy-open-rchan-$remote "pipe-mode destroy returns although a forwarded socket is still open" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        lassign [$ssh rchan socketpair] localSock remoteSock
+        set t0 [clock milliseconds]
+        $ssh destroy
+        set took [expr {[clock milliseconds] - $t0}]
+        expr {$took < 2000}
+    } -cleanup {
+        catch {close $localSock}
+    } -result 1
+
+    test $P-destroy-fast-$remote "pipe-mode destroy of an idle connection does not wait" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set pids [list [comm::comm send $hcid pid]]
+        set t0 [clock milliseconds]
+        $ssh destroy
+        set took [expr {[clock milliseconds] - $t0}]
+        after 300 {set ::hupPump 1}; vwait ::hupPump
+        list [expr {$took < 1000}] \
+            [comm::comm send $chkcid [list {*}$isAlive $pids]]
+    } -result {1 0}
+
+    test $P-on-disconnect-sub-only-$remote "hup: destroying a sub-connection leaves its parent alone" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -on-disconnect hup \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set sub [$ssh subconnection]
+        set subcid [$sub comm new]
+        set pids [list [comm::comm send $hcid pid] \
+                      [comm::comm send $hcid {exec sleep 600 &}] \
+                      [comm::comm send $subcid pid] \
+                      [comm::comm send $subcid {exec sleep 600 &}]]
+        $sub destroy
+        after-hangup
+        set res [list [comm::comm send $chkcid [list {*}$isAlive $pids]] \
+                     [comm::comm send $hcid expr 1+1]]
+        $ssh destroy
+        after-hangup
+        lappend res [comm::comm send $chkcid [list {*}$isAlive $pids]]
+    } -cleanup {
+        comm::comm send $chkcid [list catch [list exec kill {*}$pids]]
+    } -result {{1 1 0 0} 2 {0 0 0 0}}
+
+    test $P-on-disconnect-blocked-$remote "hup: a remote tclsh blocked in exec is hung up, helper dir removed" -body {
+        set ssh [::sshcomm::connection %AUTO% -host $remote \
+                     -on-disconnect hup -askpass-relay yes \
+                     -strict-host-key-checking no -forwardx11 no \
+                     -remote-config $rconfig]
+        set hcid [$ssh comm new]
+        set pids [list [comm::comm send $hcid pid]]
+        set helperDir [file dirname [$ssh askpass-relay path]]
+        # The remote event loop is stuck from here on: it can neither see
+        # the "exit" nor the EOF of its control channel.
+        comm::comm send -async $hcid {exec sleep 600}
+        after-hangup
+        lappend pids {*}[comm::comm send $chkcid {exec pgrep -u [exec id -u] -x -f {sleep 600}}]
+        set before [comm::comm send $chkcid [list {*}$isAlive $pids]]
+        $ssh destroy
+        after-hangup
+        list $before [comm::comm send $chkcid [list {*}$isAlive $pids]] \
+            [comm::comm send $chkcid [list file exists $helperDir]]
+    } -cleanup {
+        comm::comm send $chkcid [list catch [list exec kill {*}$pids]]
+    } -result {{1 1} {0 0} 0}
+
+    $chk destroy
 }
 
 #========================================
