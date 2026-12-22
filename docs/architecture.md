@@ -89,7 +89,7 @@ Each connection has two kinds of channels with different characteristics.
    ```
    set cmd [$self sshcmd {*}[$self forwarder] {*}$options(-ssh-args) {*}$host]
    ```
-   - `forwarder` (`sshcomm.tcl:496`) = `-L lport:localhost:rport`
+   - `forwarder` = `-L localhost:lport:localhost:rport -o ExitOnForwardFailure=yes` (see 4.4)
    - `-ssh-args` is inserted between the forwarder and the host (added in this branch, `15-ssh-args`)
    - With `-ssh-verbose`, `-v` is inserted right after `ssh`
 4. **Add environment / sudo**: `-env` (and `-env-lang`) add `env NAME=value...`; with `-sudo`, either
@@ -117,6 +117,30 @@ Each connection has two kinds of channels with different characteristics.
 4. Confirm that the return value is `"OK port $rport"`.
 5. On the local side, set `fileevent $mySSH readable [list $self remote readable]`, putting the control
    channel into asynchronous receive mode.
+
+### 4.4 When a port is taken in the meantime
+
+The ports of the forwards are found by probing (`probe-port`, `probe-remote-ports`) and bound a moment
+later, after the ssh authentication. In between, the port number belongs to nobody.
+
+- **The forwards name their bind address** (`-L localhost:lport:...`, `-R localhost:askpass-rport:...`).
+  Without one, ssh (`-L`) and sshd (`-R`) try both `127.0.0.1` and `::1` and are content when *either*
+  can be bound. With somebody else on `127.0.0.1:PORT`, the forward would then live on `[::1]:PORT`
+  only, and whoever connects to `127.0.0.1` (the local side with the comm cookie, the askpass helper
+  with its cookie) would talk to that somebody.
+- **`-o ExitOnForwardFailure=yes` is always given** (unix). A forward that cannot be bound makes ssh
+  exit before the remote command is started, so no cookie is sent anywhere.
+- **`connect` retries** (`connect-handshake`, at most `-connect-retries` times, default 2). It
+  recognises the failure from what ssh wrote to its stderr (`::sshcomm::forward-failure`) after ssh
+  ended before the handshake, and probes a fresh port for the forward concerned. The remote server
+  failing to listen on `-rport` takes the same path: `remote::setup` answers `ERROR listen ...`
+  instead of leaving the local side waiting.
+- When the retries run out the error says which port was taken, with errorCode `SSHCOMM PORT kind...`.
+  Any other early end of ssh is not retried; its error message now carries what ssh said.
+- Limitation: with `-ssh-verbose` (or `-debug`) and without `-remote-stderr channel`, ssh writes
+  straight to the local stderr, so sshcomm cannot read the reason and does not retry. The connection
+  still fails safely.
+- plink (Windows) has no `ExitOnForwardFailure`; there only the bind address applies.
 
 ## 5. Structure of the remote-side server (`::sshcomm::remote`)
 
@@ -255,8 +279,9 @@ askpass listener  <--- ssh -R ----  helper ($SUDO_ASKPASS)  <--- sudo -A
 
 1. `remote open` opens a listener on the local loopback (port 0) and creates a per-connection cookie.
    `probe-remote-ports` finds the remote port for the `-R` forward in the same ssh run as `-rport`.
-2. `forwarder` adds `-R askpass-rport:localhost:listener-port` and `-o ExitOnForwardFailure=yes`
-   (so a remote port taken in the meantime is a connection error, not a helper talking to a stranger).
+2. `forwarder` adds `-R localhost:askpass-rport:localhost:listener-port`. The bind address and
+   `-o ExitOnForwardFailure=yes` make a remote port taken in the meantime a connection failure
+   (retried with a fresh port, see 4.4), not a helper talking to a stranger.
 3. After `remote setup`, `remote::askpass-install` writes the helper to
    `$XDG_RUNTIME_DIR/sshcomm-<pid>/askpass` (directory and file mode 0700) and sets `::env(SUDO_ASKPASS)`.
    The file holds the port and the cookie, never a password. The directory is removed when the remote tclsh exits.

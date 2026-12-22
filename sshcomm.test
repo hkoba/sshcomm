@@ -196,7 +196,7 @@ test $P-ssh-unix-sshcmd {
     set ssh [{*}$builder -lport 3333 -rport 4444 -localhost foobar]
     $ssh unix sshcmd {*}[$ssh forwarder] localhost
 } -result [list ssh -o StrictHostKeyChecking=yes -T -Y \
-               -L 3333:foobar:4444 localhost]
+               -L foobar:3333:foobar:4444 -o ExitOnForwardFailure=yes localhost]
 
 test $P-ssh-unix-sshcmd {
     unix sshcmd with host:port
@@ -227,9 +227,10 @@ test $P-ssh-windows-sshcmd-2 {
 test $P-ssh-windows-sshcmd-3 {
     windows sshcmd with port forwarding
 } -body {
-    set ssh [{*}$builder -lport 3333 -rport 4444 -localhost foobar]
+    set ssh [{*}$builder -lport 3333 -rport 4444 -localhost foobar \
+                 -sshcmd-platform windows]
     $ssh windows sshcmd {*}[$ssh forwarder] localhost
-} -result [list plink -L 3333:foobar:4444 localhost]
+} -result [list plink -L foobar:3333:foobar:4444 localhost]
 
 test $P-on-disconnect-validate "invalid -on-disconnect errors before connecting" -body {
     catch {sshcomm::connection %AUTO% -host x -on-disconnect bogus} e
@@ -318,9 +319,52 @@ test $P-listen-addr-explicit "remote-config: an explicit -listen-addr wins" -bod
 } -result {{-listen-addr *} {-listen-addr 10.0.0.1}}
 
 test $P-listen-addr-ipv6-forwarder "forwarder brackets an IPv6 -localhost" -body {
-    set ssh [{*}$builder -lport 3333 -rport 4444 -localhost ::1]
+    set ssh [{*}$builder -lport 3333 -rport 4444 -localhost ::1 \
+                 -sshcmd-platform windows]
     $ssh forwarder
-} -result {-L {3333:[::1]:4444}}
+} -result {-L {[::1]:3333:[::1]:4444}}
+
+#========================================
+# Port forwards (GH-27): explicit bind address, ExitOnForwardFailure, and
+# the classification of ssh's complaints (connection-free parts).
+
+test $P-forwarder-bind-addr "forwarder: bind address and ExitOnForwardFailure, without -askpass-relay" -constraints unix -body {
+    set ssh [{*}$builder -lport 3333 -rport 4444]
+    set ssh6 [{*}$builder -lport 3333 -rport 4444 -localhost ::1]
+    list [$ssh forwarder] [$ssh6 forwarder]
+} -result [list {-L 127.0.0.1:3333:127.0.0.1:4444 -o ExitOnForwardFailure=yes} \
+               {-L {[::1]:3333:[::1]:4444} -o ExitOnForwardFailure=yes}]
+
+test $P-forwarder-bind-addr-askpass-ipv6 "forwarder: -R carries the bind address too (IPv6)" -constraints unix -body {
+    set ssh [{*}$builder -lport 3333 -rport 4444 -askpass-rport 5555 \
+                 -askpass-relay yes -localhost ::1]
+    lassign [$ssh askpass-relay listen] lport
+    string equal [$ssh forwarder] \
+        [list -L {[::1]:3333:[::1]:4444} -R "\[::1\]:5555:\[::1\]:$lport" \
+             -o ExitOnForwardFailure=yes]
+} -result 1
+
+test $P-forward-failure "forward-failure: which forward did ssh complain about" -body {
+    set res {}
+    foreach text [list \
+        "bind \[127.0.0.1\]:3333: Address already in use\nchannel_setup_fwd_listener_tcpip: cannot listen to port: 3333\nCould not request local forwarding." \
+        "Could not request local forwarding." \
+        "bind \[::1\]:3333: Address already in use" \
+        "Error: remote port forwarding failed for listen port 5555" \
+        "Could not request local forwarding.\nError: remote port forwarding failed for listen port 5555" \
+        "Permission denied (publickey)." \
+        "ssh: connect to host x port 22: Connection refused" \
+        "couldn't open socket: address already in use" \
+        ""] {
+        lappend res [sshcomm::forward-failure $text]
+    }
+    set res
+} -result {local local local remote {local remote} {} {} {} {}}
+
+test $P-connect-retries-validate "invalid -connect-retries errors before connecting" -body {
+    list [catch {sshcomm::connection %AUTO% -host x -connect-retries -1} e] $e \
+        [catch {sshcomm::connection %AUTO% -host x -connect-retries many} e] $e
+} -match glob -result {1 {*Invalid -connect-retries -1*} 1 {*Invalid -connect-retries many*}}
 
 test $P-peer-allowed "peer-allowed: loopback, plus explicitly bound addresses" -body {
     set res {}
@@ -377,7 +421,8 @@ test $P-askpass-forwarder "forwarder adds -R and ExitOnForwardFailure" -constrai
                  -askpass-relay yes]
     lassign [$ssh askpass-relay listen] lport cookie
     list [string equal [$ssh forwarder] \
-              [list -L 3333:127.0.0.1:4444 -R 5555:127.0.0.1:$lport \
+              [list -L 127.0.0.1:3333:127.0.0.1:4444 \
+                   -R 127.0.0.1:5555:127.0.0.1:$lport \
                    -o ExitOnForwardFailure=yes]] \
         [regexp {^[0-9a-f]{36}$} $cookie]
 } -result {1 1}
@@ -387,7 +432,8 @@ test $P-askpass-forwarder-windows "no ssh -o option for plink" -body {
                  -askpass-relay yes -sshcmd-platform windows]
     lassign [$ssh askpass-relay listen] lport
     string equal [$ssh forwarder] \
-        [list -L 3333:127.0.0.1:4444 -R 5555:127.0.0.1:$lport]
+        [list -L 127.0.0.1:3333:127.0.0.1:4444 \
+             -R 127.0.0.1:5555:127.0.0.1:$lport]
 } -result 1
 
 # Run the generated helper against the local listener directly (what the
@@ -664,6 +710,152 @@ foreach remote [split $opts(remote) ,] {
         $ssh destroy
         expr {"0.0.0.0" in $res}
     } -result 1
+}
+
+#========================================
+# Port forwards (GH-27): when somebody else holds 127.0.0.1:PORT, ssh must
+# give up instead of living on [::1]:PORT only, nothing may reach that
+# somebody, and [connect] finds itself another port.
+
+foreach remote [split $opts(remote) ,] {
+    # The somebody: a listener on 127.0.0.1 only, counting what it gets.
+    set ::squatHits {}
+    proc squat-accept {sock addr port} {
+        fconfigure $sock -blocking 0
+        lappend ::squatHits [list connect [read $sock]]
+        close $sock
+    }
+    proc squat-pump {{ms 300}} {after $ms {set ::squatPump 1}; vwait ::squatPump}
+    # The same on the remote host, through a connection of its own.
+    set chk [::sshcomm::connection %AUTO% -host $remote \
+                 -strict-host-key-checking no -forwardx11 no]
+    set chkcid [$chk comm new]
+    set remoteSquat {apply {{} {
+        set ::squatHits {}
+        set ::squatSock [socket -server {apply {{sock args} {
+            lappend ::squatHits connect
+            close $sock
+        }}} -myaddr 127.0.0.1 0]
+        lindex [fconfigure $::squatSock -sockname] end
+    }}}
+    set remoteSquatEnd {apply {{} {
+        close $::squatSock
+        set ::squatHits
+    }}}
+    set connOpts [list -host $remote -strict-host-key-checking no \
+                      -forwardx11 no -remote-config $rconfig]
+
+    set squat [socket -server squat-accept -myaddr 127.0.0.1 0]
+    set port [lindex [fconfigure $squat -sockname] end]
+
+    foreach stderrMode {local channel} {
+        test $P-fwd-lport-taken-$stderrMode-$remote "-lport taken: clear error, nothing sent to the holder ($stderrMode)" -setup {
+            set ::squatHits {}
+        } -body {
+            set ssh [::sshcomm::connection %AUTO% {*}$connOpts \
+                         -autoconnect no -remote-stderr $stderrMode \
+                         -lport $port -connect-retries 0]
+            set res [list [catch {$ssh connect} e eopts] \
+                         [string match "*port taken by somebody else (-lport $port)*" $e] \
+                         [dict get $eopts -errorcode] [$ssh cget -lport]]
+            squat-pump
+            lappend res $::squatHits
+            # The object is back to "not connected" and can be used again.
+            $ssh configure -lport "" -connect-retries 2
+            $ssh connect
+            lappend res [comm::comm send [$ssh comm new] expr 6*7]
+        } -cleanup {
+            catch {$ssh destroy}
+        } -result [list 1 1 {SSHCOMM PORT local} $port {} 42]
+
+        test $P-fwd-lport-retry-$stderrMode-$remote "-lport taken: a retry gets a fresh port ($stderrMode)" -setup {
+            set ::squatHits {}
+        } -body {
+            set ssh [::sshcomm::connection %AUTO% {*}$connOpts \
+                         -remote-stderr $stderrMode -lport $port]
+            set res [list [expr {[$ssh cget -lport] != $port}] \
+                         [comm::comm send [$ssh comm new] expr 6*7]]
+            squat-pump
+            lappend res $::squatHits
+        } -cleanup {
+            catch {$ssh destroy}
+        } -result {1 42 {}}
+    }
+
+    close $squat
+
+    test $P-fwd-aport-taken-$remote "-askpass-rport taken on the remote: ssh exits, the helper never meets the holder" -setup {
+        set port [comm::comm send $chkcid $remoteSquat]
+    } -body {
+        set ssh [::sshcomm::connection %AUTO% {*}$connOpts \
+                     -autoconnect no -askpass-relay yes \
+                     -askpass-relay-command {apply {{conn prompt} {return pw}}} \
+                     -askpass-rport $port -connect-retries 0]
+        list [catch {$ssh connect} e eopts] \
+            [string match "*port taken by somebody else (-askpass-rport $port)*" $e] \
+            [dict get $eopts -errorcode] [$ssh askpass-relay path]
+    } -cleanup {
+        catch {$ssh destroy}
+        set hits [comm::comm send $chkcid $remoteSquatEnd]
+    } -result {1 1 {SSHCOMM PORT remote} {}}
+
+    test $P-fwd-aport-taken-nohit-$remote "... and the holder saw no connection" -body {
+        set hits
+    } -result {}
+
+    test $P-fwd-aport-retry-$remote "-askpass-rport taken on the remote: a retry gets a fresh port" -setup {
+        set port [comm::comm send $chkcid $remoteSquat]
+    } -body {
+        set ssh [::sshcomm::connection %AUTO% {*}$connOpts \
+                     -askpass-relay yes \
+                     -askpass-relay-command {apply {{conn prompt} {return "pw $prompt"}}} \
+                     -askpass-rport $port]
+        set acid [$ssh comm new]
+        list [expr {[$ssh cget -askpass-rport] != $port}] \
+            [comm::comm send $acid {exec $::env(SUDO_ASKPASS) hello}] \
+            [comm::comm send $chkcid {set ::squatHits}]
+    } -cleanup {
+        catch {$ssh destroy}
+        comm::comm send $chkcid $remoteSquatEnd
+    } -result {1 {pw hello} {}}
+
+    test $P-fwd-rport-taken-$remote "-rport taken on the remote: reported, not waited for" -setup {
+        set port [comm::comm send $chkcid $remoteSquat]
+    } -body {
+        set ssh [::sshcomm::connection %AUTO% {*}$connOpts \
+                     -autoconnect no -rport $port -connect-retries 0]
+        list [catch {$ssh connect} e eopts] \
+            [string match "*port taken by somebody else (-rport $port)*" $e] \
+            [dict get $eopts -errorcode]
+    } -cleanup {
+        catch {$ssh destroy}
+        comm::comm send $chkcid $remoteSquatEnd
+    } -result {1 1 {SSHCOMM PORT remote-listen}}
+
+    test $P-fwd-rport-retry-$remote "-rport taken on the remote: a retry gets a fresh port" -setup {
+        set port [comm::comm send $chkcid $remoteSquat]
+    } -body {
+        set ssh [::sshcomm::connection %AUTO% {*}$connOpts -rport $port]
+        list [expr {[$ssh cget -rport] != $port}] \
+            [comm::comm send [$ssh comm new] expr 6*7] \
+            [comm::comm send $chkcid {set ::squatHits}]
+    } -cleanup {
+        catch {$ssh destroy}
+        comm::comm send $chkcid $remoteSquatEnd
+    } -result {1 42 {}}
+
+    # (-rport is given so that no probe runs: that would fail first.)
+    test $P-fwd-other-failure-$remote "another early ssh failure is not retried, and says what ssh said" -body {
+        set ssh [::sshcomm::connection %AUTO% {*}$connOpts \
+                     -autoconnect no -tclsh /nonexistent/tclsh -rport 9]
+        list [catch {$ssh connect} e] \
+            [string match "*ended before the handshake:*nonexistent*" $e] \
+            [$ssh cget -tclsh]
+    } -cleanup {
+        catch {$ssh destroy}
+    } -result {1 1 /nonexistent/tclsh}
+
+    $chk destroy
 }
 
 #========================================

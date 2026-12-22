@@ -86,7 +86,7 @@
    ```
    set cmd [$self sshcmd {*}[$self forwarder] {*}$options(-ssh-args) {*}$host]
    ```
-   - `forwarder`（`sshcomm.tcl:496`）= `-L lport:localhost:rport`
+   - `forwarder` = `-L localhost:lport:localhost:rport -o ExitOnForwardFailure=yes`（4.4 参照）
    - `-ssh-args` はフォワーダとホストの間に挿入（このブランチ `15-ssh-args` で追加）
    - `-ssh-verbose` 時は `ssh` 直後に `-v` を挿入
 4. **環境・sudo の付与**: `-env`（および `-env-lang`）で `env NAME=value...`、`-sudo` 時は
@@ -114,6 +114,29 @@
 4. 戻り値が `"OK port $rport"` であることを確認。
 5. ローカル側で `fileevent $mySSH readable [list $self remote readable]` を設定し、
    制御チャネルを非同期受信モードへ。
+
+### 4.4 探索したポートを先に取られた場合
+
+フォワードのポートは探索（`probe-port`、`probe-remote-ports`）で決め、少し後（ssh の認証後）に bind する。
+その間、そのポート番号は誰のものでもない。
+
+- **フォワードに bind アドレスを明示する**（`-L localhost:lport:...`、`-R localhost:askpass-rport:...`）。
+  省略すると、ssh（`-L`）と sshd（`-R`）は `127.0.0.1` と `::1` の両方を試し、**どちらか一方**でも
+  bind できれば成功として扱う。他者が `127.0.0.1:PORT` を持っていると、フォワードは `[::1]:PORT` だけに
+  でき、`127.0.0.1` につなぐ側（comm の cookie を送るローカル側、cookie を送る askpass ヘルパー）は
+  その他者と話してしまう。
+- **`-o ExitOnForwardFailure=yes` を常に付ける**（unix）。bind できないフォワードがあると、ssh は
+  リモートのコマンドを起動する前に終了する。cookie はどこにも送られない。
+- **`connect` が再試行する**（`connect-handshake`。最大 `-connect-retries` 回、既定 2）。
+  ssh がハンドシェイクの前に終わったとき、ssh の stderr の内容からこの失敗を見分け
+  （`::sshcomm::forward-failure`）、該当するフォワードのポートを探索し直す。
+  リモートサーバが `-rport` で待ち受けられなかった場合も同じ経路を通る。`remote::setup` は
+  ローカル側を待たせたままにせず、`ERROR listen ...` を返す。
+- 再試行を使い切ると、どのポートが取られていたかをエラーで示す（errorCode は `SSHCOMM PORT 種別...`）。
+  それ以外の理由で ssh が早く終わった場合は再試行しない。エラーメッセージには ssh の出力が付く。
+- 制限: `-ssh-verbose`（または `-debug`）で、かつ `-remote-stderr channel` でない場合、ssh の stderr は
+  ローカルの stderr に直接出る。sshcomm は理由を読めないので、再試行しない。接続が安全に失敗する点は同じ。
+- plink（Windows）には `ExitOnForwardFailure` が無いので、bind アドレスの明示だけが効く。
 
 ## 5. リモート側サーバの構造（`::sshcomm::remote`）
 
@@ -249,8 +272,9 @@ askpass listener  <--- ssh -R ----  ヘルパー ($SUDO_ASKPASS)  <--- sudo -A
 
 1. `remote open` がローカルのループバック（ポート 0）に listener を開き、接続ごとの cookie を作る。
    `-R` フォワード用のリモートポートは、`probe-remote-ports` が `-rport` と同じ ssh 実行で探す。
-2. `forwarder` が `-R askpass-rport:localhost:listenerのポート` と `-o ExitOnForwardFailure=yes` を足す
-   （探索後にリモートポートを先取りされた場合、ヘルパーが他人と話すのではなく接続エラーになる）。
+2. `forwarder` が `-R localhost:askpass-rport:localhost:listenerのポート` を足す。
+   bind アドレスの明示と `-o ExitOnForwardFailure=yes` により、探索後にリモートポートを先取りされた場合、
+   ヘルパーが他人と話すのではなく接続の失敗になる（新しいポートで再試行する。4.4 参照）。
 3. `remote setup` の後、`remote::askpass-install` がヘルパーを
    `$XDG_RUNTIME_DIR/sshcomm-<pid>/askpass`（ディレクトリ・ファイルとも 0700）に書き、`::env(SUDO_ASKPASS)` を設定する。
    ファイルに入るのはポートと cookie だけで、パスワードは入らない。ディレクトリはリモート tclsh の終了時に削除される。

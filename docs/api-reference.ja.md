@@ -42,7 +42,8 @@ comm::comm send -async $c2 {script...}
 | `-host` | `""` | 接続先。`host` または `host:port`。**リスト指定可**（最後の要素がホスト、手前は追加 ssh 引数として扱われる）|
 | `-lport` | `""` | ローカル転送ポート（空/0なら自動探索）|
 | `-rport` | `""` | リモート転送ポート（空なら自動探索）|
-| `-localhost` | `127.0.0.1` | フォワードに使うループバックアドレス（IPv6 回避のため IPv4 既定）。ローカルの接続先、`-L` のリモート側転送先、およびリモートサーバの既定の待ち受けアドレスになる |
+| `-localhost` | `127.0.0.1` | フォワードに使うループバックアドレス（IPv6 回避のため IPv4 既定）。ローカルの接続先、`-L` / `-R` フォワードの bind アドレスと転送先、およびリモートサーバの既定の待ち受けアドレスになる |
+| `-connect-retries` | `2` | フォワードのポート（`-lport`、`-rport`、`-askpass-rport`）を、探索から bind までの間に他者に取られたとき、`connect` が新しいポートでやり直す回数（[architecture.ja.md](architecture.ja.md) §4.4）。再試行では、明示的に指定したポートも探索したポートに置き換える。`0` なら指定したポートだけを使う。回数を使い切ったときのエラーは errorCode が `SSHCOMM PORT 種別...`（`local`、`remote`、`remote-listen`）になる |
 | `-sshcmd` | `""` | ssh コマンドを明示指定（指定時はプラットフォーム分岐をスキップ）|
 | `-ssh-args` | `""` | フォワーダとホストの間に挿入する追加引数（ブランチ `15-ssh-args` で追加）|
 | `-ssh-verbose` | `no` | `ssh -v`（および `2>@ stderr`）|
@@ -95,7 +96,7 @@ comm::comm send -async $c2 {script...}
 | `comm forget cid` | `:467` | comm を shutdown して後始末 |
 | `comm list` | `:478` | 生成済み comm id 一覧 |
 | `forward new spec` | `:417` | Cookie 認証付きフォワード接続を確立（`spec`=`comm`/`raw`）|
-| `forwarder` | `:496` | `-L lport:localhost:rport` を返す |
+| `forwarder` | — | ポートフォワードを ssh のオプションとして返す。`-L localhost:lport:localhost:rport`、`-askpass-relay` のときは `-R localhost:askpass-rport:localhost:listenerのポート` も、unix ではさらに `-o ExitOnForwardFailure=yes` |
 | `sshcmd ?args?` | `:514` | ssh コマンド行を組み立て（プラットフォーム分岐）|
 | `unix sshcmd` | `:534` | 現役。`ssh` 用コマンド生成 |
 | `windows sshcmd` | `:561` | **現役（重要）**。`plink` 用。テスト未整備→追加推奨 |

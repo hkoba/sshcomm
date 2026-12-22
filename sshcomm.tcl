@@ -135,6 +135,21 @@ namespace eval ::sshcomm {
 	set port
     }
 
+    # Did ssh give up because a port forward could not be set up? $text is
+    # what ssh wrote to its stderr. Pure function. Returns the list of the
+    # forwards concerned: "local" (-L, the port on this side was taken) and/or
+    # "remote" (-R, the port on the remote side was taken); empty otherwise.
+    proc forward-failure text {
+        set result {}
+        if {[regexp {Could not request local forwarding|cannot listen to port|bind \[?[^\n]*: Address already in use} $text]} {
+            lappend result local
+        }
+        if {[regexp {remote port forwarding failed} $text]} {
+            lappend result remote
+        }
+        set result
+    }
+
     proc finally {varName command} {
 	# [apply] is to discard additional arguments from [trace add var].
         uplevel 1 [list trace add variable $varName unset \
@@ -296,6 +311,14 @@ snit::type sshcomm::connection {
     option -lport ""; # Local port
     option -rport ""; # Remote port
     option -localhost 127.0.0.1; # To use ipv4 instead of ipv6.
+
+    # The ports of the forwards are found by probing, and bound a moment
+    # later; somebody else can take one in between. ssh then gives up before
+    # anything is sent (see [forwarder]), and [connect] starts over with a
+    # fresh port, at most this many times. On such a retry a port given
+    # explicitly (-lport, -rport, -askpass-rport) is replaced by a probed one
+    # as well; use 0 to insist on the given ports.
+    option -connect-retries 2
 
     option -sshcmd ""
     option -ssh-args ""
@@ -564,11 +587,13 @@ snit::type sshcomm::connection {
 	if {$options(-env-style) ni {env sudo}} {
 	    error "Invalid -env-style $options(-env-style) (env | sudo)"
 	}
+	if {![string is integer -strict $options(-connect-retries)]
+	    || $options(-connect-retries) < 0} {
+	    error "Invalid -connect-retries $options(-connect-retries)"
+	}
 	# Validate -env before anything is started.
 	::sshcomm::env-assignments [$self remote-env]
-	$self remote open $options(-host)
-	$self remote prereq
-	$self remote setup {*}$args
+	$self connect-handshake {*}$args
 	if {$options(-askpass-relay)} {
 	    $self askpass-relay install
 	}
@@ -577,6 +602,117 @@ snit::type sshcomm::connection {
 	    $self disconnect-watch install
 	}
 	set mySSH
+    }
+
+    # Start the remote tclsh and its server: [remote open], [remote prereq]
+    # and [remote setup]. When that fails because one of the forwarded ports
+    # was taken in the meantime, try again with a fresh port.
+    method connect-handshake args {
+	if {$options(-via) ne ""} {
+	    # A sub-connection has no port forward of its own.
+	    $self remote open $options(-host)
+	    $self remote prereq
+	    $self remote setup {*}$args
+	    return
+	}
+	set portOpts {local -lport remote -askpass-rport remote-listen -rport}
+	foreach name [dict values $portOpts] {
+	    set given($name) $options($name)
+	}
+	set host $options(-host)
+	for {set attempt 0} 1 {incr attempt} {
+	    if {![catch {
+		$self remote open $host
+		$self remote prereq
+		$self remote setup {*}$args
+	    } error eopts]} {
+		return
+	    }
+	    set ecode [dict get $eopts -errorcode]
+	    if {[lrange $ecode 0 1] eq {SSHCOMM PORT}} {
+		# The remote server could not listen on -rport; ssh is alive.
+		set taken [lrange $ecode 2 end]
+		set said $error
+		$self connect-abort
+	    } elseif {$mySSH ne "" && [$self ssh-wait-eof 0]} {
+		# ssh is gone before the handshake was over. Ask it why.
+		set said [$self connect-abort]
+		set taken [::sshcomm::forward-failure $said]
+		if {![llength $taken]} {
+		    if {$said ne ""} {
+			append error "\nssh to $host ended before the handshake: $said"
+		    }
+		    return -options $eopts $error
+		}
+	    } else {
+		return -options $eopts $error
+	    }
+	    set names {}
+	    foreach kind $taken {
+		lappend names [dict get $portOpts $kind]
+	    }
+	    set what {}
+	    foreach name $names {
+		lappend what "$name $options($name)"
+	    }
+	    set what [join $what ", "]
+	    if {$attempt >= $options(-connect-retries)} {
+		# Leave the options as they were given, for a later [connect].
+		foreach name [array names given] {
+		    set options($name) $given($name)
+		}
+		return -code error -errorcode [list SSHCOMM PORT {*}$taken] \
+		    "Can not connect to $host: port taken by somebody else\
+		     ($what), [expr {$attempt + 1}] attempt(s): $said"
+	    }
+	    ::sshcomm::dlog 1 connect retry [expr {$attempt + 1}] $host:\
+		port taken ($what): $said
+	    foreach name $names {
+		set options($name) ""
+	    }
+	}
+    }
+
+    # Give up a connection attempt which failed during the handshake, and
+    # bring the object back to its unconnected state. Returns what ssh wrote
+    # to its stderr, as far as it can be seen from here: not at all when it
+    # goes straight to our own stderr (-ssh-verbose without -remote-stderr
+    # channel).
+    method connect-abort {} {
+	set said ""
+	if {$myCtrlChan ne "" && $myCtrlChan ne $mySSH} {
+	    logged_safe_do 2 close $myCtrlChan
+	}
+	if {$mySSH ne ""} {
+	    if {![$self ssh-wait-eof 0]} {
+		logged_safe_do 2 puts $mySSH "exit"
+		logged_safe_do 2 flush $mySSH
+		if {![$self ssh-wait-eof $options(-destroy-timeout)]
+		    && [set sshpids [pid $mySSH]] ne ""} {
+		    logged_safe_do 2 exec kill {*}$sshpids
+		}
+	    }
+	    # Without a redirection, Tcl collects the stderr of ssh and
+	    # reports it here.
+	    set rc [catch {close $mySSH} said]
+	    ::sshcomm::dlog 2 connect-abort closed $mySSH rc $rc msg $said
+	}
+	if {$mySSHError ne ""} {
+	    catch {
+		fconfigure $mySSHError -blocking 0
+		foreach line [split [string trimright [read $mySSHError] \n] \n] {
+		    append said \n $line
+		    $self remote stderr-line $line
+		}
+	    }
+	    logged_safe_do 2 close $mySSHError
+	    set mySSHError ""
+	}
+	set mySSH ""
+	set myCtrlChan ""
+	set myCtrlMode pipe
+	set myCtrlPending ""
+	string trim $said
     }
 
     # -on-disconnect hup: open the socket whose closing tells the remote
@@ -904,6 +1040,12 @@ snit::type sshcomm::connection {
                                {*}[$self remote-config {*}$args]]
         set line [$self remote lread]
         ::sshcomm::dlog 3 remote::setup result $line
+	if {[lindex $line 0] eq "ERROR" && [lindex $line 1] eq "listen"} {
+	    # Most likely the port was taken after it had been probed.
+	    return -code error -errorcode {SSHCOMM PORT remote-listen} \
+		"remote tclsh on $options(-host) can not listen on port\
+		 $rport: [lindex $line 2]"
+	}
 	if {![regexp {^OK port (\d+)$} $line -> port]
 	    || ($rport != 0 && $port != $rport)} {
 	    error "Unknown result: $line"
@@ -990,19 +1132,23 @@ snit::type sshcomm::connection {
     # diagnostics) in -remote-stderr channel mode. Works in both control modes.
     method {remote read-error} {} {
 	if {[gets $mySSHError line] >= 0} {
-	    if {$options(-on-remote-stderr) ne ""} {
-		if {[catch {
-		    uplevel #0 [list {*}$options(-on-remote-stderr) $line]
-		} err]} {
-		    ::sshcomm::dlog 1 on-remote-stderr error $options(-host) $err
-		}
-	    } else {
-		::sshcomm::dlog 4 remote-stderr $options(-host) $line
-	    }
+	    $self remote stderr-line $line
 	}
 	if {[eof $mySSHError]} {
 	    ::sshcomm::dlog 3 remote-stderr eof $options(-host)
 	    catch {fileevent $mySSHError readable {}}
+	}
+    }
+
+    method {remote stderr-line} line {
+	if {$options(-on-remote-stderr) ne ""} {
+	    if {[catch {
+		uplevel #0 [list {*}$options(-on-remote-stderr) $line]
+	    } err]} {
+		::sshcomm::dlog 1 on-remote-stderr error $options(-host) $err
+	    }
+	} else {
+	    ::sshcomm::dlog 4 remote-stderr $options(-host) $line
 	}
     }
 
@@ -1295,22 +1441,33 @@ snit::type sshcomm::connection {
 
     #========================================
 
+    # The port forwards, as ssh options.
+    #
+    # Each one names its bind address ($options(-localhost)). Without it ssh
+    # (-L) and sshd (-R) try both 127.0.0.1 and ::1 and are content when
+    # either can be bound: when somebody else holds 127.0.0.1:PORT, the
+    # forward lives on [::1]:PORT only, and whoever connects to 127.0.0.1 --
+    # we with the comm cookie, the askpass helper with its cookie -- talks to
+    # that somebody. With the address given the forward fails instead, and
+    # ExitOnForwardFailure makes ssh exit before the remote command is
+    # started, so nothing is sent to anyone. [connect] then retries.
     method forwarder {} {
-	set fw [list -L $options(-lport):[host-port $options(-localhost) \
-					      $options(-rport)]]
+	set localhost $options(-localhost)
+	set fw [list -L [host-port $localhost \
+			     $options(-lport)]:[host-port $localhost \
+						    $options(-rport)]]
 	if {$options(-askpass-relay)} {
-	    lappend fw -R \
-		$options(-askpass-rport):[host-port $options(-localhost) \
-					      $myAskpassLPort]
-	    set platform $options(-sshcmd-platform)
-	    if {$platform eq ""} {
-		set platform $::tcl_platform(platform)
-	    }
-	    if {$platform ne "windows"} {
-		# Without this, ssh only warns when the remote port was taken
-		# in the meantime, and the helper would talk to a stranger.
-		lappend fw -o ExitOnForwardFailure=yes
-	    }
+	    lappend fw -R [host-port $localhost \
+			       $options(-askpass-rport)]:[host-port $localhost \
+							      $myAskpassLPort]
+	}
+	set platform $options(-sshcmd-platform)
+	if {$platform eq ""} {
+	    set platform $::tcl_platform(platform)
+	}
+	if {$platform ne "windows"} {
+	    # (plink has no such option.)
+	    lappend fw -o ExitOnForwardFailure=yes
 	}
 	set fw
     }
@@ -1629,8 +1786,17 @@ proc ::sshcomm::remote::setup {port args} {
     if {[set addr [cget -listen-addr ""]] ni {"" *}} {
 	lappend sockOpts -myaddr $addr
     }
-    variable myServerSock [x socket -server [namespace current]::accept \
-			       {*}$sockOpts $port]
+    variable myServerSock
+    if {[catch {
+	x socket -server [namespace current]::accept {*}$sockOpts $port
+    } myServerSock]} {
+	# Typically: the port was taken after the local side had probed it.
+	# Say so instead of leaving the local side waiting for the "OK".
+	set msg $myServerSock
+	set myServerSock ""
+	x puts [list ERROR listen $msg]
+	return
+    }
     variable allowedPeers {}
     foreach {a h p} [fconfigure $myServerSock -sockname] {
 	if {$a ni {0.0.0.0 ::}} {
