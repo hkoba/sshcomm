@@ -89,9 +89,11 @@
    - `forwarder`（`sshcomm.tcl:496`）= `-L lport:localhost:rport`
    - `-ssh-args` はフォワーダとホストの間に挿入（このブランチ `15-ssh-args` で追加）
    - `-ssh-verbose` 時は `ssh` 直後に `-v` を挿入
-4. **環境・sudo の付与**: `-env-lang` で `env LANG=...`、`-sudo` 時は
+4. **環境・sudo の付与**: `-env`（および `-env-lang`）で `env NAME=value...`、`-sudo` 時は
    `-sudo-askpass-path`（外部ヘルパ→`sudo -A`）または `-sudo-askpass-command`（Tclコールバック→`sudo -S`）。
-5. **パイプを開く**: `set mySSH [open [list | {*}$cmd] w+]`、行バッファに設定。
+   このとき環境変数は sudo 自身に渡す（`sudo -A NAME=value... tclsh`、§14）。
+5. **パイプを開く**: `set mySSH [open [list | {*}$cmd] w+]`、行バッファかつ UTF-8 に設定。
+   最初に送る 1 行で、リモートの `stdin` / `stdout` / `stderr` も UTF-8 にする（§14）。
 6. sudo を `-S`（askpass-command）で使う場合、`[sudo]` プロンプトを `remote expect` で待ち、
    パスワードを送る（`XXX: This can block`）。
 
@@ -286,6 +288,8 @@ comm::comm send $cid {exec systemctl restart foo}
 サブ接続の通信はすべて親のリモート tclsh のイベントループを通る。そこで長い blocking `exec` をすると、その間
 サブ接続も止まるので、重い処理はサブ接続側で行うこと。`sudo` は sudoers に `requiretty` が無い設定で使う。
 
+サブ接続は親の `-env` を引き継ぎ、自分のランチャに適用する（§14）。
+
 ## 13. リモートセッションの後始末（`-on-disconnect hup`）
 
 sshcomm は pty なし（`ssh -T`）で ssh を実行する。そのためリモート tclsh の stdout / stderr は
@@ -351,3 +355,64 @@ ProxyCommand env --ignore-signal=HUP gcloud compute start-iap-tunnel <instance> 
 - サーバ側では、`sshd_config` の `ClientAliveInterval 60` と `ClientAliveCountMax 3` で、応答しなくなった
   クライアントを数分で切断できる。クライアントの設定に依存しない。
 - 実験的な `gcloud sshcmd`（`gcloud compute ssh`）は ProxyCommand を内部で組み立てるので、この方法は使えない。
+
+## 14. エンコーディングとリモートの環境変数（`-env`）
+
+### 14.1 制御パイプは常に UTF-8
+
+リモートの tclsh は、たいてい C ロケールで起動する。`ssh host command` はログインシェルを経由しないし、
+`SendEnv LANG LC_*` はサーバ側に対応する `AcceptEnv` がある場合しか効かない。そのままでは標準チャネルが
+`iso8859-1` になる。そこで、どのリモート tclsh にも最初の 1 行として
+`::sshcomm::remoteInitScript`（ASCII のみの 1 行）を送り、`stdin`・`stdout`・`stderr` を UTF-8 にする。
+ローカル側のパイプも UTF-8 にする（`::sshcomm::utf8-channel`）。これはすべての起動経路で行われ、
+どちらのロケールにも依存しない。
+
+- `stderr` も揃える。リモート tclsh の 3 つの標準チャネルが一致するようにするため。
+  `-remote-stderr channel` のとき、ローカル側はこれを UTF-8 として読む。
+- ローカル側が Tcl 9 の場合、UTF-8 でないバイト列（別のエンコーディングで書くリモートの子プロセスなど）は
+  U+FFFD に置き換える（`-profile replace`）。置き換えないと、それ以降の `gets` がすべて失敗する。
+
+これで直るのは**チャネル**だけである。リモート tclsh の `encoding system` は引き続きロケールに従い、
+ファイル名・`exec` の引数・`open` の既定エンコーディングもそれに従う。現在の値は `$conn remote encoding` で分かる。
+
+### 14.2 リモートを UTF-8 ロケールにする
+
+Tcl 9.0 では、ロケールは起動時から正しく、かつその後も正しいままでなければならない。
+`encoding system utf-8` は定着しない（次の `interp create` や `thread::create` が環境変数から決め直す）し、
+すでに開いているチャネルのエンコーディングは変わらない。そのため、リモート tclsh 自体の環境変数を設定する
+`-env` を用意した:
+
+```tcl
+set conn [sshcomm::connection %AUTO% -host h -env {LC_ALL C.UTF-8}]
+$conn remote encoding      ;# => utf-8
+```
+
+Tcl にとって意味があるのはロケールの**名前**だけである。子プロセスは、そのロケールが実際に
+インストールされているかどうかを見る（無ければ bash や perl が警告を出す）。`C.UTF-8` は現行の Linux
+ディストリビューションにある。`-env` / `-env-lang` を指定しなければ、リモートの環境には手を加えない。
+
+| 起動経路 | コマンド |
+|---|---|
+| 通常の ssh | `ssh ... env NAME=value... tclsh`（値はリモートシェル向けにクォートする）|
+| 通常の ssh + `-sudo` | `ssh ... [env SUDO_ASKPASS=...] sudo -A NAME=value... tclsh` |
+| `subconnection`（`-env-style env`）| `env NAME=value... {*}$launcher tclsh` |
+| `$conn sudo`（`-env-style sudo`）| `sudo -A [-u user] NAME=value... tclsh` |
+
+### 14.3 sudo
+
+3 通りの置き方を試した（Ubuntu 24.04 の sudo 1.9.15 と Fedora 44 の sudo 1.9.17、`env_reset` 付きの
+標準の sudoers）。何でも実行できるユーザ（`ALL`）と、1 つのコマンドだけ許可されたユーザの両方で確認した:
+
+| 形式 | `ALL` ルール | 1 コマンドのみ許可 |
+|---|---|---|
+| `sudo NAME=value cmd` | すべての変数が設定される | `LANG` / `LC_*` は設定される。それ以外の変数はエラーで拒否される |
+| `sudo env NAME=value cmd` | すべての変数が設定される | 拒否される（`env` は許可されたコマンドではない）|
+| `env NAME=value sudo cmd` | `LANG` / `LC_*` は残る。それ以外は黙って落とされる | 同じ |
+
+sshcomm は 1 番目の形式を使う。`LANG` / `LC_*` については sudoers の変更が要らず、ルールが `ALL` の場合
+（または `SETENV` 付きの場合）は他の変数も設定でき、許可されない場合は変数が黙って消えるのではなく
+sudo がエラーを出す。制限は次のとおり:
+
+- 制限付きルールのもとで `LANG` / `LC_*` 以外の変数を渡すには、sudoers に `SETENV:`（または `setenv`）が要る。
+- 制限付きルールのもとでは、`/` や `%` を含むロケール値は sudo の `env_check` に拒否される。
+- `SUDO_ASKPASS` は sudo 自身のための変数なので、呼び出し側の環境に置いたままにする。

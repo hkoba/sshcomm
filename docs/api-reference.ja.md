@@ -59,7 +59,9 @@ comm::comm send -async $c2 {script...}
 | `-destroy-timeout` | `3000` | pipe モードで、`destroy` がリモート側の自発的な終了を待つ時間（ms）。過ぎたら ssh クライアントを終了させる。ssh が自分では終われない場合（リモートのバックグラウンド子プロセスがセッションを握っている、`rchan socketpair` のソケットが開いたまま）でも `destroy` が戻るようになった。何も残っていない接続では待たない |
 | `-via` | `""` | サブ接続の親 connection。`subconnection` / `sudo` が設定する（手で指定するものではない）|
 | `-launcher` | `""` | サブ接続の tclsh の前に置くコマンドプレフィックス（例: `sudo -A`）|
-| `-env-lang` | `""` | リモートの `LANG` 環境変数 |
+| `-env` | `{}` | リモート tclsh に与える環境変数。`{name value ...}` 形式。通常の ssh・サブ接続・`$conn sudo` のすべての起動経路で有効。サブ接続は、自分の `-env` を指定しない限り親のものを引き継ぐ。リモートを UTF-8 ロケールにするのに使う（例: `-env {LC_ALL C.UTF-8}`、[architecture.md](architecture.ja.md) §14）|
+| `-env-lang` | `""` | `-env {LANG 値}` の短縮形 |
+| `-env-style` | `env` | サブ接続が `-env` を `-launcher` に渡す方法。`env`: `env NAME=value... launcher tclsh`。`sudo`: `launcher NAME=value... tclsh`（sudo 自身の構文。`$conn sudo` はこちらを使う）|
 | `-debug` | `no` | 全デバッグ機能を有効化（後述）|
 | `-remote-config` | `{}` | リモート `remote::setup` へ渡す設定（例: `-verbose yes`）。`-listen-addr addr` でリモートサーバの待ち受けアドレスを指定できる。省略時は `-localhost` と同じ（ループバックのみ）。`-listen-addr *` で全インターフェイス（旧挙動）|
 | `-plugins` | `{}` | **【実験的】** リモートへ転送する追加プラグイン名前空間（~10年未使用・テスト免除）|
@@ -100,7 +102,9 @@ comm::comm send -async $c2 {script...}
 | `gcloud sshcmd` | `:574` | **【実験的】** `gcloud compute ssh` 用。ほぼ未使用・テスト免除 |
 | `probe-remote-port host` | `:500` | リモートの空きポート探索 |
 | `remote open/prereq/setup/...` | `:248`〜 | 接続確立の各段（内部）|
-| `remote eval command` | `:321` | 制御チャネル経由の同期 RPC（貧者のRPC）|
+| `remote eval command` | `:321` | 制御チャネル経由の同期 RPC（貧者のRPC）。チャネルはロケールに関係なく両端とも UTF-8 |
+| `remote encoding` | — | ハンドシェイク直後にリモート tclsh が報告した `encoding system`。リモートのロケールに従う（`-env` 参照）。UTF-8 だと仮定せず、ここで確認できる |
+| `remote pid` | — | リモート tclsh のプロセス ID |
 | `rchan open cid fileName` | `:618` | **【実験的】** リモートファイルをローカルへストリーム（`r` のみ）|
 | `rchan socketpair` | `:649` | **【実験的】** 生ソケット対を作る |
 | `sudo ?-user name? ?options?` | — | リモートで `sudo -A` 経由の 2 つ目の tclsh を起動し、サブ接続として返す。サブ接続は完全な `sshcomm::connection`（`comm new`・`rchan`・`remote eval`・`-control-channel` などがそのまま使える）|

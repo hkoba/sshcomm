@@ -237,6 +237,70 @@ test $P-on-disconnect-validate "invalid -on-disconnect errors before connecting"
 } -match glob -result "*Invalid -on-disconnect bogus*"
 
 #========================================
+# Remote environment: -env / -env-lang (connection-free parts).
+
+test $P-env-assignments "env-assignments: name value pairs -> NAME=value" -body {
+    list [sshcomm::env-assignments {}] \
+        [sshcomm::env-assignments {LC_ALL C.UTF-8 FOO {a b}}] \
+        [catch {sshcomm::env-assignments {LC_ALL}} e] $e \
+        [catch {sshcomm::env-assignments {A=B c}} e] $e \
+        [catch {sshcomm::env-assignments {{A B} c}} e] $e
+} -match glob -result [list {} {LC_ALL=C.UTF-8 {FOO=a b}} \
+                           1 {*name value pairs*} \
+                           1 {*Invalid environment variable name*} \
+                           1 {*Invalid environment variable name*}]
+
+test $P-env-sh-quote "sh-quote: words survive the remote shell" -constraints unix -body {
+    set res {}
+    foreach w [list abc LC_ALL=C.UTF-8 {a b} it's {} {X=a$b"c`d\e} "two\nlines"] {
+        set q [sshcomm::sh-quote $w]
+        lappend res [string equal [exec sh -c "printf %s $q"] $w]
+    }
+    lappend res [sshcomm::sh-quote LC_ALL=C.UTF-8]
+} -result {1 1 1 1 1 1 1 LC_ALL=C.UTF-8}
+
+test $P-env-lang-shorthand "-env-lang is shorthand for -env {LANG ...}" -body {
+    set a [{*}$builder -host x -env-lang ja_JP.UTF-8]
+    set b [{*}$builder -host x -env {LANG ja_JP.UTF-8}]
+    set c [{*}$builder -host x -env {LC_ALL C.UTF-8 LANG C} -env-lang ja_JP.UTF-8]
+    set d [{*}$builder -host x]
+    list [$a remote-env] [$b remote-env] [$c remote-env] [$d remote-env]
+} -result {{LANG ja_JP.UTF-8} {LANG ja_JP.UTF-8} {LC_ALL C.UTF-8 LANG ja_JP.UTF-8} {}}
+
+test $P-env-validate "invalid -env / -env-style error before connecting" -body {
+    list [catch {sshcomm::connection %AUTO% -host x -env {LC_ALL}} e] $e \
+        [catch {sshcomm::connection %AUTO% -host x -env {A=B c}} e] $e \
+        [catch {sshcomm::connection %AUTO% -host x -env-style bogus} e] $e
+} -match glob -result [list 1 {*name value pairs*} \
+                           1 {*Invalid environment variable name*} \
+                           1 {*Invalid -env-style bogus*}]
+
+test $P-env-inherit "a sub-connection inherits -env unless given its own" -body {
+    set ssh [{*}$builder -host x -env {LC_ALL C.UTF-8} -env-lang C]
+    set s1 [$ssh subconnection -autoconnect no]
+    set s2 [$ssh subconnection -autoconnect no -env {TZ UTC}]
+    set s3 [$ssh subconnection -autoconnect no -env-lang ja_JP.UTF-8]
+    set s4 [$s1 subconnection -autoconnect no]
+    set res {}
+    foreach s [list $s1 $s2 $s3 $s4] {
+        lappend res [$s remote-env] [$s cget -env-style]
+    }
+    set res
+} -result [list {LC_ALL C.UTF-8 LANG C} env {TZ UTC} env \
+               {LC_ALL C.UTF-8 LANG ja_JP.UTF-8} env {LC_ALL C.UTF-8 LANG C} env]
+
+test $P-env-sudo "\$conn sudo hands -env to sudo itself" -body {
+    set ssh [{*}$builder -host x -env {LC_ALL C.UTF-8}]
+    set s [$ssh sudo -user www -autoconnect no]
+    list [$s cget -launcher] [$s cget -env-style] [$s remote-env]
+} -result {{sudo -A -u www} sudo {LC_ALL C.UTF-8}}
+
+test $P-remote-init-script "the remote init script is one line of ASCII" -body {
+    list [regexp {^[\x20-\x7e]+$} $::sshcomm::remoteInitScript] \
+        [info complete $::sshcomm::remoteInitScript]
+} -result {1 1}
+
+#========================================
 # Listen address of the remote server (connection-free parts).
 
 test $P-listen-addr-default "remote-config: -listen-addr defaults to -localhost" -body {
@@ -843,6 +907,185 @@ foreach remote [split $opts(remote) ,] {
         $chk destroy
         set res
     } -result {{} 0 0}
+}
+
+#========================================
+# Encoding of the control pipe, and the environment of the remote tclsh
+# (-env / -env-lang), on each launch path: plain ssh, -via sub-connection and
+# a sudo-style launcher. Run against every tclsh found on the remote (8.6
+# and 9.0 differ here), started in the C locale unless said otherwise.
+
+# Non-ASCII test text, spelled with escapes so that this file reads the same
+# under any system encoding: "nihongo" in hiragana (4 characters).
+set encText "\u306b\u307b\u3093\u3054"
+
+# The remote tclsh without any locale (what a server without AcceptEnv gives).
+set noLocale {env -u LANG -u LC_ALL -u LC_CTYPE}
+
+# A stand-in for sudo with env_reset: the environment of the caller is
+# dropped, NAME=value arguments are set for the command.
+set resetSudo [list sh -c {exec env -i PATH="$PATH" "$@"} fakesudo]
+
+# {encoding-system-now  encoding-system-of-a-new-interp}
+set encProbe {
+    set i [interp create]
+    set res [list [encoding system] [interp eval $i {encoding system}]]
+    interp delete $i
+    set res
+}
+
+proc enc-pump {{ms 400}} {after $ms {set ::encPump 1}; vwait ::encPump}
+
+foreach remote [split $opts(remote) ,] {
+    set ssh [::sshcomm::connection %AUTO% -host $remote \
+                 -strict-host-key-checking no -forwardx11 no]
+    set tclshList [$ssh remote eval {
+        set res {}
+        foreach t {tclsh8.6 tclsh9.0} {
+            if {[auto_execok $t] ne ""} {lappend res $t}
+        }
+        if {![llength $res]} {lappend res tclsh}
+        set res
+    }]
+    $ssh destroy
+
+    foreach tclsh $tclshList {
+        set T $tclsh-$remote
+        set common [list -host $remote -strict-host-key-checking no \
+                        -forwardx11 no -remote-config $rconfig]
+
+        #----------------------------------------
+        # C locale, pipe mode.
+        set ::encErr {}
+        set ssh [::sshcomm::connection %AUTO% {*}$common \
+                     -tclsh "$noLocale $tclsh" \
+                     -remote-stderr channel \
+                     -on-remote-stderr {apply {line {lappend ::encErr $line}}}]
+        set cid [$ssh comm new]
+
+        test $P-enc-report-$T "the remote encoding and pid are reported" -body {
+            list [$ssh remote encoding] \
+                [string equal [$ssh remote encoding] [comm::comm send $cid {encoding system}]] \
+                [string equal [$ssh remote pid] [comm::comm send $cid pid]]
+        } -result {iso8859-1 1 1}
+
+        test $P-enc-eval-$T "remote eval round trip of non-ASCII text (C locale)" -body {
+            list [$ssh remote eval [list set ::encS $encText]] \
+                [$ssh remote eval {string length $::encS}]
+        } -result [list $encText 4]
+
+        test $P-enc-comm-$T "a value set through the pipe comes back intact through comm" -body {
+            list [comm::comm send $cid {set ::encS}] \
+                [comm::comm send $cid [list string length $encText]]
+        } -result [list $encText 4]
+
+        test $P-enc-stderr-$T "remote stderr is UTF-8 too (C locale)" -body {
+            comm::comm send $cid [list apply {s {puts stderr "ERR $s"; flush stderr}} $encText]
+            enc-pump
+            expr {"ERR $encText" in $::encErr}
+        } -result 1
+
+        #----------------------------------------
+        # -via, C locale.
+        test $P-enc-via-$T "-via round trip of non-ASCII text (C locale)" -body {
+            set sub [$ssh subconnection -launcher $noLocale -tclsh $tclsh]
+            set subcid [$sub comm new]
+            set res [list [$sub remote encoding] \
+                         [$sub remote eval [list set ::encS $encText]] \
+                         [$sub remote eval {string length $::encS}] \
+                         [comm::comm send $subcid {set ::encS}] \
+                         [expr {[$sub remote pid] != [$ssh remote pid]}]]
+            $sub destroy
+            set res
+        } -result [list iso8859-1 $encText 4 $encText 1]
+
+        test $P-env-via-$T "-via: -env gives a UTF-8 remote, also after interp create" -body {
+            # (No launcher: the parent tclsh is in the C locale already.)
+            set sub [$ssh subconnection -tclsh $tclsh \
+                         -env {LC_ALL C.UTF-8 SSHCOMM_T {a b's}}]
+            set subcid [$sub comm new]
+            set res [list [$sub remote encoding] \
+                         [comm::comm send $subcid $encProbe] \
+                         [comm::comm send $subcid {set ::env(SSHCOMM_T)}] \
+                         [$sub remote eval [list string length $encText]]]
+            $sub destroy
+            set res
+        } -result {utf-8 {utf-8 utf-8} {a b's} 4}
+
+        #----------------------------------------
+        # sudo-style launcher: only what the launcher itself is given survives.
+        test $P-env-sudo-style-$T "sudo-style launcher: -env-style sudo passes -env through" -body {
+            set sub [$ssh subconnection -launcher $resetSudo -tclsh $tclsh \
+                         -env-style sudo -env {LC_ALL C.UTF-8}]
+            set subcid [$sub comm new]
+            set res [list [$sub remote encoding] \
+                         [comm::comm send $subcid $encProbe] \
+                         [$sub remote eval [list string length $encText]] \
+                         [comm::comm send $subcid [list string length $encText]]]
+            $sub destroy
+            set res
+        } -result {utf-8 {utf-8 utf-8} 4 4}
+
+        test $P-env-sudo-reset-$T "sudo-style launcher: `env NAME=value launcher` is dropped by it" -body {
+            set sub [$ssh subconnection -launcher $resetSudo -tclsh $tclsh \
+                         -env {LC_ALL C.UTF-8}]
+            # ... and still the pipe is UTF-8.
+            set res [list [$sub remote encoding] \
+                         [$sub remote eval [list string length $encText]]]
+            $sub destroy
+            set res
+        } -result {iso8859-1 4}
+
+        $ssh destroy
+
+        #----------------------------------------
+        # C locale, socket mode: the remote stdout belongs to the application.
+        test $P-enc-stdout-$T "puts of non-ASCII text to the remote stdout (C locale)" -body {
+            set ::encOut {}
+            set ssh [::sshcomm::connection %AUTO% {*}$common \
+                         -tclsh "$noLocale $tclsh" \
+                         -control-channel socket \
+                         -on-remote-output {apply {line {lappend ::encOut $line}}}]
+            set cid [$ssh comm new]
+            set res [list [comm::comm send $cid [list apply {s {
+                list [catch {puts stdout "OUT $s"; flush stdout} m] $m
+            }} $encText]]]
+            enc-pump
+            lappend res [expr {"OUT $encText" in $::encOut}] \
+                [$ssh remote eval [list string length $encText]]
+            $ssh destroy
+            set res
+        } -result {{0 {}} 1 4}
+
+        #----------------------------------------
+        # Plain ssh with -env.
+        test $P-env-plain-$T "plain ssh: -env gives a UTF-8 remote, also after interp create" -body {
+            set ssh [::sshcomm::connection %AUTO% {*}$common -tclsh $tclsh \
+                         -env {LC_ALL C.UTF-8 SSHCOMM_T {a b's}}]
+            set cid [$ssh comm new]
+            set res [list [$ssh remote encoding] \
+                         [comm::comm send $cid $encProbe] \
+                         [comm::comm send $cid {set ::env(SSHCOMM_T)}]]
+            # A sub-connection inherits it, although its launcher drops the
+            # environment of the parent tclsh.
+            set sub [$ssh subconnection -launcher $resetSudo -env-style sudo]
+            lappend res [$sub remote encoding] \
+                [$sub remote eval {set ::env(SSHCOMM_T)}]
+            $ssh destroy
+            set res
+        } -result {utf-8 {utf-8 utf-8} {a b's} utf-8 {a b's}}
+
+        test $P-env-lang-$T "-env-lang keeps working and equals -env {LANG ...}" -body {
+            set res {}
+            foreach envOpts {{-env-lang C.UTF-8} {-env {LANG C.UTF-8}}} {
+                set ssh [::sshcomm::connection %AUTO% {*}$common \
+                             -tclsh "env -u LC_ALL -u LC_CTYPE $tclsh" {*}$envOpts]
+                lappend res [$ssh remote encoding] [$ssh remote eval {set ::env(LANG)}]
+                $ssh destroy
+            }
+            set res
+        } -result {utf-8 C.UTF-8 utf-8 C.UTF-8}
+    }
 }
 
 #========================================
