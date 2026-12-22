@@ -59,7 +59,9 @@ From `sshcomm.tcl:172` onward. Extracted from the `option` declarations (with de
 | `-destroy-timeout` | `3000` | Pipe mode: how long (ms) `destroy` waits for the remote side to finish by itself before it terminates the ssh client. `destroy` no longer hangs when ssh cannot exit by itself (a remote background child holding the session, a socket of `rchan socketpair` still open). An idle connection is not delayed. |
 | `-via` | `""` | Parent connection of a sub-connection. Set by `subconnection` / `sudo`; not meant to be given by hand. |
 | `-launcher` | `""` | Command prefix put before the tclsh of a sub-connection (e.g. `sudo -A`). |
-| `-env-lang` | `""` | The remote `LANG` environment variable. |
+| `-env` | `{}` | Environment variables for the remote tclsh, as `{name value ...}`. Applied on every launch path: plain ssh, sub-connections and `$conn sudo`. A sub-connection inherits them from its parent unless given its own `-env`. Use it to give the remote a UTF-8 locale, e.g. `-env {LC_ALL C.UTF-8}` ([architecture.md](architecture.md) §14). |
+| `-env-lang` | `""` | Shorthand for `-env {LANG value}`. |
+| `-env-style` | `env` | How a sub-connection hands `-env` to its `-launcher`. `env`: `env NAME=value... launcher tclsh`. `sudo`: `launcher NAME=value... tclsh` (sudo's own syntax; `$conn sudo` sets this). |
 | `-debug` | `no` | Enables all debugging features (see below). |
 | `-remote-config` | `{}` | Configuration passed to the remote `remote::setup` (e.g. `-verbose yes`). `-listen-addr addr` sets the address the remote server listens on; when omitted it is the same as `-localhost` (loopback only). `-listen-addr *` listens on every interface (the old behavior). |
 | `-plugins` | `{}` | **[experimental]** Additional plugin namespaces to transfer to the remote (unused for ~10 years; exempt from testing). |
@@ -100,7 +102,9 @@ Setting `-debug` to true:
 | `gcloud sshcmd` | `:574` | **[experimental]** For `gcloud compute ssh`. Almost unused; exempt from testing. |
 | `probe-remote-port host` | `:500` | Discovers a free port on the remote. |
 | `remote open/prereq/setup/...` | `:248` onward | The individual stages of establishing a connection (internal). |
-| `remote eval command` | `:321` | Synchronous RPC over the control channel (poor man's RPC). |
+| `remote eval command` | `:321` | Synchronous RPC over the control channel (poor man's RPC). The channel is UTF-8 on both ends, whatever the locales are. |
+| `remote encoding` | — | `encoding system` of the remote tclsh, as reported right after the handshake. It follows the remote locale (see `-env`); check it here instead of assuming. |
+| `remote pid` | — | Process id of the remote tclsh. |
 | `rchan open cid fileName` | `:618` | **[experimental]** Streams a remote file to the local side (`r` only). |
 | `rchan socketpair` | `:649` | **[experimental]** Creates a raw socket pair. |
 | `sudo ?-user name? ?options?` | — | Starts a second tclsh on the remote through `sudo -A` and returns it as a sub-connection: a full `sshcomm::connection` (`comm new`, `rchan`, `remote eval`, `-control-channel`, ...). |

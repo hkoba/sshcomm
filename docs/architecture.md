@@ -92,9 +92,11 @@ Each connection has two kinds of channels with different characteristics.
    - `forwarder` (`sshcomm.tcl:496`) = `-L lport:localhost:rport`
    - `-ssh-args` is inserted between the forwarder and the host (added in this branch, `15-ssh-args`)
    - With `-ssh-verbose`, `-v` is inserted right after `ssh`
-4. **Add environment / sudo**: `-env-lang` adds `env LANG=...`; with `-sudo`, either
-   `-sudo-askpass-path` (external helper → `sudo -A`) or `-sudo-askpass-command` (Tcl callback → `sudo -S`).
-5. **Open the pipe**: `set mySSH [open [list | {*}$cmd] w+]`, configured to line buffering.
+4. **Add environment / sudo**: `-env` (and `-env-lang`) add `env NAME=value...`; with `-sudo`, either
+   `-sudo-askpass-path` (external helper → `sudo -A`) or `-sudo-askpass-command` (Tcl callback → `sudo -S`),
+   and the variables go to sudo itself (`sudo -A NAME=value... tclsh`, §14).
+5. **Open the pipe**: `set mySSH [open [list | {*}$cmd] w+]`, configured to line buffering and UTF-8.
+   The first line sent makes the remote `stdin` / `stdout` / `stderr` UTF-8 too (§14).
 6. When using sudo via `-S` (askpass-command), wait for the `[sudo]` prompt with `remote expect` and
    send the password (`XXX: This can block`).
 
@@ -295,6 +297,8 @@ All traffic of a sub-connection passes through the event loop of the parent's re
 blocking `exec` there stalls the sub-connection for its duration, so do the heavy work in the
 sub-connection itself. `sudo` needs a sudoers setup without `requiretty`.
 
+A sub-connection inherits `-env` from its parent and applies it to its own launcher (§14).
+
 ## 13. Hanging up the remote session (`-on-disconnect hup`)
 
 sshcomm runs ssh without a pty (`ssh -T`), so the remote tclsh's stdout and stderr are pipes to
@@ -363,3 +367,68 @@ ProxyCommand env --ignore-signal=HUP gcloud compute start-iap-tunnel <instance> 
   client that no longer answers within a few minutes, whatever the client's configuration.
 - The experimental `gcloud sshcmd` (`gcloud compute ssh`) builds its ProxyCommand internally, so nothing
   can be put in front of it there.
+
+## 14. Encoding and the remote environment (`-env`)
+
+### 14.1 The control pipe is always UTF-8
+
+The remote tclsh usually starts in the C locale: `ssh host command` does not go through a login
+shell, and `SendEnv LANG LC_*` only works where the server has a matching `AcceptEnv`. Its standard
+channels would then be `iso8859-1`. So the first line every remote tclsh receives
+(`::sshcomm::remoteInitScript`, one line of ASCII) sets `stdin`, `stdout` and `stderr` to UTF-8, and
+the local end of the pipe is UTF-8 as well (`::sshcomm::utf8-channel`). This holds on every launch
+path and does not depend on either locale.
+
+- `stderr` follows, so that the three standard channels of the remote tclsh agree. With
+  `-remote-stderr channel` the local side reads it as UTF-8.
+- On the local side, under Tcl 9, bytes that are not UTF-8 (a remote child process writing in some
+  other encoding) are replaced by U+FFFD (`-profile replace`) instead of making every further `gets`
+  fail.
+
+This fixes the *channels* only. `encoding system` of the remote tclsh still follows its locale, and
+with it file names, `exec` arguments and the default encoding of `open`. `$conn remote encoding`
+reports it.
+
+### 14.2 Giving the remote a UTF-8 locale
+
+Under Tcl 9.0 the locale has to be right from the start and stay so: `encoding system utf-8` does
+not stick (the next `interp create` or `thread::create` derives it from the environment again), and
+channels that are already open keep their encoding. Hence `-env`, which sets environment variables
+for the remote tclsh itself:
+
+```tcl
+set conn [sshcomm::connection %AUTO% -host h -env {LC_ALL C.UTF-8}]
+$conn remote encoding      ;# => utf-8
+```
+
+Only the locale *name* matters to Tcl; child processes do care whether the locale is installed
+(bash and perl print warnings otherwise). `C.UTF-8` exists on current Linux distributions.
+Without `-env` / `-env-lang` the remote environment is left alone.
+
+| Launch path | Command |
+|---|---|
+| plain ssh | `ssh ... env NAME=value... tclsh` (values quoted for the remote shell) |
+| plain ssh, `-sudo` | `ssh ... [env SUDO_ASKPASS=...] sudo -A NAME=value... tclsh` |
+| `subconnection` (`-env-style env`) | `env NAME=value... {*}$launcher tclsh` |
+| `$conn sudo` (`-env-style sudo`) | `sudo -A [-u user] NAME=value... tclsh` |
+
+### 14.3 sudo
+
+Three placements were tested (sudo 1.9.15 on Ubuntu 24.04 and 1.9.17 on Fedora 44, stock sudoers
+with `env_reset`), as a user allowed to run everything (`ALL`) and as a user allowed to run one
+command only:
+
+| Form | `ALL` rule | one command only |
+|---|---|---|
+| `sudo NAME=value cmd` | every variable is set | `LANG` / `LC_*` are set; any other variable is refused with an error |
+| `sudo env NAME=value cmd` | every variable is set | refused (`env` is not the permitted command) |
+| `env NAME=value sudo cmd` | `LANG` / `LC_*` survive; others are dropped silently | the same |
+
+sshcomm uses the first form. It needs no sudoers change for `LANG` / `LC_*`, sets other variables
+wherever the rule is `ALL` (or carries `SETENV`), and otherwise fails with a message from sudo
+instead of losing the variable silently. The limits:
+
+- A variable other than `LANG` / `LC_*` under a restricted rule needs `SETENV:` (or `setenv`) in
+  sudoers.
+- A locale value containing `/` or `%` is refused by sudo's `env_check` under a restricted rule.
+- `SUDO_ASKPASS` is for sudo itself and stays in the environment of the caller.

@@ -223,6 +223,53 @@ namespace eval ::sshcomm {
         set value
     }
 
+    # Sent to a remote tclsh as the very first thing, on every launch path:
+    # the control pipe is UTF-8 whatever the remote locale is. (The remote
+    # tclsh usually starts in the C locale -- no login shell, no AcceptEnv --
+    # so its standard channels would be iso8859-1 otherwise.) stderr follows,
+    # so that all three standard channels of the remote tclsh agree.
+    # One line of pure ASCII, hence readable under any system encoding.
+    variable remoteInitScript [join {
+        {fconfigure stdin -encoding utf-8}
+        {fconfigure stdout -encoding utf-8}
+        {fconfigure stderr -encoding utf-8}
+    } {; }]
+
+    # Local end of such a channel. Under Tcl 9 a byte sequence that is not
+    # UTF-8 (a remote child process writing in some other encoding) would
+    # make every further [gets] fail in the default strict profile; replace
+    # it by U+FFFD instead. (Tcl 8.6 has no -profile, and never fails.)
+    proc utf8-channel {chan args} {
+        fconfigure $chan -encoding utf-8 {*}$args
+        catch {fconfigure $chan -profile replace}
+    }
+
+    # {name value ...} -> {NAME=value ...}, after validation.
+    proc env-assignments envDict {
+        if {[catch {dict size $envDict}]} {
+            error "-env must be a list of name value pairs: $envDict"
+        }
+        set result {}
+        dict for {name value} $envDict {
+            if {![regexp {^[A-Za-z_][A-Za-z0-9_]*$} $name]} {
+                error "Invalid environment variable name in -env: $name"
+            }
+            if {[string first \0 $value] >= 0} {
+                error "Invalid value for $name in -env (NUL)"
+            }
+            lappend result $name=$value
+        }
+        set result
+    }
+
+    # Quote a word for the remote shell which ssh hands the command line to.
+    proc sh-quote word {
+        if {[regexp {^[A-Za-z0-9_@%+=:,./-]+$} $word]} {
+            return $word
+        }
+        return '[string map {' {'\''}} $word]'
+    }
+
     # Generate an unguessable connection cookie. The control socket grants
     # arbitrary remote code execution to whoever presents a valid cookie, so
     # prefer a CSPRNG (/dev/urandom). Fall back to the old time+rand scheme
@@ -259,7 +306,17 @@ snit::type sshcomm::connection {
     option -sudo no
     option -sudo-askpass-path "";    # external helper
     option -sudo-askpass-command ""; # tcl callback
+    # Environment variables for the remote tclsh: {name value ...}. Applied
+    # on every launch path (plain ssh, -via sub-connection, [$conn sudo]).
+    # A sub-connection inherits them from its parent unless given its own.
+    option -env {}
+    # Shorthand for -env {LANG value}.
     option -env-lang ""
+    # How a sub-connection (-via) hands -env to its -launcher:
+    #   "env"  : env NAME=value... {*}$launcher $tclsh
+    #   "sudo" : {*}$launcher NAME=value... $tclsh   (sudo's own syntax;
+    #            [$conn sudo] uses this)
+    option -env-style env
 
     # Relay the SUDO_ASKPASS requests of the remote side back to this (local)
     # process over an `ssh -R` forward. A tiny helper script is installed in a
@@ -504,6 +561,11 @@ snit::type sshcomm::connection {
 	if {$options(-via) ne "" && $options(-sudo)} {
 	    error "-sudo can not be combined with -via (use -launcher)"
 	}
+	if {$options(-env-style) ni {env sudo}} {
+	    error "Invalid -env-style $options(-env-style) (env | sudo)"
+	}
+	# Validate -env before anything is started.
+	::sshcomm::env-assignments [$self remote-env]
 	$self remote open $options(-host)
 	$self remote prereq
 	$self remote setup {*}$args
@@ -529,6 +591,19 @@ snit::type sshcomm::connection {
 	}
 	::sshcomm::dlog 2 disconnect-watch ok $options(-host) $line
 	set myWatchSock $sock
+    }
+
+    # The effective environment of the remote tclsh, as a dict: -env, with
+    # -env-lang (when given) as its LANG.
+    method remote-env {} {
+	set env $options(-env)
+	if {[catch {dict size $env}]} {
+	    error "-env must be a list of name value pairs: $env"
+	}
+	if {$options(-env-lang) ne ""} {
+	    dict set env LANG $options(-env-lang)
+	}
+	set env
     }
 
     option -wait-after-probe 150
@@ -571,29 +646,33 @@ snit::type sshcomm::connection {
             set cmd [linsert $cmd 1 -v]
         }
 
-	set envlist {}
-	
-	if {$options(-env-lang) ne ""} {
-	    lappend envlist LANG=$options(-env-lang)
+	# The command line goes through the remote shell: quote the values.
+	set assign {}
+	foreach item [::sshcomm::env-assignments [$self remote-env]] {
+	    lappend assign [::sshcomm::sh-quote $item]
 	}
 
-	set sudo {}
 	if {$options(-sudo)} {
+	    # -env is handed to sudo itself (`sudo NAME=value... tclsh`): that
+	    # works for LANG / LC_* with any sudoers, and where it is not
+	    # permitted sudo says so, instead of dropping the variable silently
+	    # as it does with `env NAME=value sudo ...` (env_reset).
+	    # SUDO_ASKPASS is for sudo itself, so it stays in front.
 	    if {$options(-sudo-askpass-path) ne ""} {
-		lappend envlist SUDO_ASKPASS=$options(-sudo-askpass-path)
-		set sudo [list sudo -A]
+		lappend cmd env [::sshcomm::sh-quote \
+				     SUDO_ASKPASS=$options(-sudo-askpass-path)] \
+		    sudo -A
 	    } elseif {$options(-sudo-askpass-command) ne ""} {
-		set sudo [list sudo -S]
+		lappend cmd sudo -S
 	    } else {
 		error "No sudo askpass method for -sudo!\nPlease specify either -sudo-askpass-path or -sudo-askpass-command"
 	    }
-	}
-	
-	if {$envlist ne ""} {
-	    lappend cmd env {*}$envlist
+	    lappend cmd {*}$assign
+	} elseif {[llength $assign]} {
+	    lappend cmd env {*}$assign
 	}
 
-	lappend cmd {*}$sudo $options(-tclsh)
+	lappend cmd $options(-tclsh)
 
 	# Decide where ssh's stderr (which relays the remote tclsh's stderr) goes.
 	set writeErr ""
@@ -610,7 +689,9 @@ snit::type sshcomm::connection {
 
 	::sshcomm::dlog 2 open $cmd
 	set mySSH [open [list | {*}$cmd] w+]
-	fconfigure $mySSH -buffering line
+	# UTF-8 on this end, whatever the local locale is. Input translation
+	# stays "auto" as before; output is always a bare newline.
+	::sshcomm::utf8-channel $mySSH -buffering line -translation {auto lf}
 	# Until the optional control-channel handoff (Phase 3), all control I/O
 	# (remote eval/lread/puts) runs over the SSH pipe.
 	set myCtrlChan $mySSH
@@ -619,7 +700,7 @@ snit::type sshcomm::connection {
 	    # The ssh child now holds the write end; the parent must drop it so
 	    # the read end reaches eof when ssh exits.
 	    close $writeErr
-	    fconfigure $mySSHError -buffering line
+	    ::sshcomm::utf8-channel $mySSHError -buffering line
 	    fileevent $mySSHError readable [list $self remote read-error]
 	}
 
@@ -628,7 +709,10 @@ snit::type sshcomm::connection {
             $self remote expect {^\[sudo\].*:}
             $self remote puts [{*}$options(-sudo-askpass-command)]
 	}
-	
+
+	# ... and UTF-8 on the remote end, before anything else is sent.
+	$self remote puts $::sshcomm::remoteInitScript
+
 	set mySSH
     }
     
@@ -788,6 +872,20 @@ snit::type sshcomm::connection {
 	} else {
 	    set myRemoteHasOwnComm yes
 	}
+	lassign [$self remote eval {list [pid] [encoding system]}] \
+	    myRemotePid myRemoteEncoding
+    }
+
+    # What the remote tclsh reported right after the handshake.
+    # [encoding system] there follows the remote locale (see -env): check it
+    # here instead of assuming. The control pipe itself is always UTF-8.
+    variable myRemotePid ""
+    variable myRemoteEncoding ""
+    method {remote pid} {} {
+	set myRemotePid
+    }
+    method {remote encoding} {} {
+	set myRemoteEncoding
     }
 
     method {remote setup} args {
@@ -806,7 +904,6 @@ snit::type sshcomm::connection {
                                {*}[$self remote-config {*}$args]]
         set line [$self remote lread]
         ::sshcomm::dlog 3 remote::setup result $line
-	# XXX: Should record remote pid
 	if {![regexp {^OK port (\d+)$} $line -> port]
 	    || ($rport != 0 && $port != $rport)} {
 	    error "Unknown result: $line"
@@ -951,6 +1048,7 @@ snit::type sshcomm::connection {
 		       -tclsh $options(-tclsh) \
 		       -remote-config $options(-remote-config) \
 		       -on-disconnect $options(-on-disconnect) \
+		       -env [$self remote-env] \
 		       {*}$args -via $self]
 	lappend myChildren $child
 	set child
@@ -965,7 +1063,8 @@ snit::type sshcomm::connection {
 	    lappend launcher -u [dict get $args -user]
 	    set args [dict remove $args -user]
 	}
-	$self subconnection -launcher $launcher {*}$args
+	# -env goes to sudo itself: `sudo -A NAME=value... tclsh`.
+	$self subconnection -launcher $launcher -env-style sudo {*}$args
     }
 
     method children {} {
@@ -983,7 +1082,15 @@ snit::type sshcomm::connection {
     method {via open} {} {
 	set via $options(-via)
 	lassign [$via rchan socketpair] localSock remoteSock
-	set cmd [list {*}$options(-launcher) $options(-tclsh)]
+	# No shell is involved here ($cmd is exec'ed as is): no quoting.
+	set assign [::sshcomm::env-assignments [$self remote-env]]
+	if {![llength $assign]} {
+	    set cmd [list {*}$options(-launcher) $options(-tclsh)]
+	} elseif {$options(-env-style) eq "sudo"} {
+	    set cmd [list {*}$options(-launcher) {*}$assign $options(-tclsh)]
+	} else {
+	    set cmd [list env {*}$assign {*}$options(-launcher) $options(-tclsh)]
+	}
 	if {$options(-on-disconnect) eq "hup"} {
 	    # Our watcher hangs up a whole session: give this tclsh one of
 	    # its own, or destroying the sub-connection alone would take the
@@ -996,10 +1103,10 @@ snit::type sshcomm::connection {
 
 	set mySSH $localSock
 	set myCtrlChan $mySSH
-	fconfigure $mySSH -buffering line -encoding utf-8 -translation lf
+	::sshcomm::utf8-channel $mySSH -buffering line -translation lf
+	puts $mySSH $::sshcomm::remoteInitScript
 	puts $mySSH {
-	    fconfigure stdin -encoding utf-8
-	    fconfigure stdout -encoding utf-8 -buffering line
+	    fconfigure stdout -buffering line
 	    puts [list sshcomm-ready [pid]]
 	}
 	flush $mySSH
