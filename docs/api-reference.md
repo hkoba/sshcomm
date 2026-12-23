@@ -42,7 +42,8 @@ From `sshcomm.tcl:172` onward. Extracted from the `option` declarations (with de
 | `-host` | `""` | The connection target. `host` or `host:port`. **A list is allowed** (the last element is the host, and the preceding elements are treated as additional ssh arguments). |
 | `-lport` | `""` | Local forwarding port (auto-discovered if empty/0). |
 | `-rport` | `""` | Remote forwarding port (auto-discovered if empty). |
-| `-localhost` | `127.0.0.1` | The loopback address used for forwarding (defaults to IPv4 to avoid IPv6): what the local side connects to, the remote-side destination of `-L`, and the default listen address of the remote server. |
+| `-localhost` | `127.0.0.1` | The loopback address used for forwarding (defaults to IPv4 to avoid IPv6): what the local side connects to, the bind address and the destination of the `-L` / `-R` forwards, and the default listen address of the remote server. |
+| `-connect-retries` | `2` | How many times `connect` starts over with a fresh port when a port of a forward (`-lport`, `-rport`, `-askpass-rport`) was taken by somebody else between probing and binding ([architecture.md](architecture.md) §4.4). On a retry an explicitly given port is replaced by a probed one too; `0` insists on the given ports. When the retries run out, the error has the errorCode `SSHCOMM PORT kind...` (`local`, `remote`, `remote-listen`). |
 | `-sshcmd` | `""` | Explicitly specify the ssh command (skips the platform branching when set). |
 | `-ssh-args` | `""` | Additional arguments inserted between the forwarder and the host (added on branch `15-ssh-args`). |
 | `-ssh-verbose` | `no` | `ssh -v` (and `2>@ stderr`). |
@@ -95,7 +96,7 @@ Setting `-debug` to true:
 | `comm forget cid` | `:467` | Shuts down a comm and cleans up. |
 | `comm list` | `:478` | Lists the comm ids that have been created. |
 | `forward new spec` | `:417` | Establishes a forwarded connection with cookie authentication (`spec`=`comm`/`raw`). |
-| `forwarder` | `:496` | Returns `-L lport:localhost:rport`. |
+| `forwarder` | — | Returns the port forwards as ssh options: `-L localhost:lport:localhost:rport`, with `-askpass-relay` also `-R localhost:askpass-rport:localhost:listener-port`, and (unix) `-o ExitOnForwardFailure=yes`. |
 | `sshcmd ?args?` | `:514` | Assembles the ssh command line (with platform branching). |
 | `unix sshcmd` | `:534` | Active. Generates the command for `ssh`. |
 | `windows sshcmd` | `:561` | **active (important)**. For `plink`. Test coverage is missing → adding it is recommended. |
